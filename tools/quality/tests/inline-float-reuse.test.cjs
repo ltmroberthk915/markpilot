@@ -203,10 +203,13 @@ test('editing a settled formula reuses the shell and locates the new glyphs afte
   const editor = fixture();
   editor.edit('t');
   assert.equal(editor.framesToVisibility(), 3);
+  const settledLeft = editor.box.style.left;
+  assert.ok(parseFloat(settledLeft) > 0);
   const oldLease = editor.entry().lease;
   const { reused, oldBox, previous } = editor.edit('tx');
   assert.equal(reused, true);
   assert.equal(editor.box, oldBox);
+  assert.equal(editor.box.style.left, '', 'remeasure from the safe CSS origin');
   assert.equal(editor.box.innerHTML, '<math>tx</math>');
   assert.equal(editor.box.dataset.mpTo, '34');
   assert.equal(oldLease.valid(), false);
@@ -216,6 +219,7 @@ test('editing a settled formula reuses the shell and locates the new glyphs afte
   editor.layout.height = 55;
   assert.equal(editor.framesToVisibility(), 2);
   assert.equal(editor.box.style.top, '162px');
+  assert.equal(editor.box.style.left, settledLeft, 'restore the measured source anchor');
   assert.equal(editor.box.style.height, '55px');
   assert.equal(editor.box.scrollLeft, 0);
   editor.box.clickGlyph();

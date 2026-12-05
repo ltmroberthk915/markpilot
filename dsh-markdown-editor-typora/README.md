@@ -1,3 +1,7 @@
+# MarkPilot for DSH 2.1.15
+
+在窄分栏或放大正文后点开行内公式，正文宽度保持稳定。把短公式扩写成长公式时，超宽内容可以在预览框内横滚。安装或更新可在 DSH 插件管理器中选择 `dsh-markdown-editor-typora`。[插件下载与版本说明](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.15)
+
 # MarkPilot for DSH 2.1.11
 
 左栏选对话，中间写 Markdown，右栏与 AI 讨论。开启「编辑区透明」，壁纸会原样穿过正文区域。书页和研报各自保留标题样式、排版和明暗配色。
