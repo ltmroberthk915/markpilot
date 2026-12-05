@@ -69,3 +69,16 @@ test('pointer gesture handoffs preserve a newer selection instead of reclaiming 
   assert.match(source,/!cell && event\.target\?\.closest\('\.mp-inline-float, \.mp-cm6-math, \.mp-cm6-math-block'\)/);
 });
 
+test('copying a visual break restores its spelling and the full intersecting math atom',async () => {
+  const [,codec]=await modules;
+  const projection=await import(pathToFileURL(path.join(root,'dsh-markpilot/src-cm6/cell-math-projection.js')).href);
+  const raw=' x\\|y<BR />$abc$<br>z ', text=codec.mappedEditableCell(raw).text;
+  const bindings={...codec,...projection,cellPlainOffsetAt:(_div,_node,off)=>off,cellEditPlainText:()=>text,
+    cellEdit:{from:0,to:raw.length,surface:{open:-1}},view:{state:{sliceDoc:()=>raw}},cellRenderableMath:()=>true};
+  const run=Function(...Object.keys(bindings),declaration('cellPlainSelection')+';return cellPlainSelection;')(...Object.values(bindings));
+  const range=(startOffset,endOffset)=>({startOffset,endOffset});
+  assert.equal(run({},range(1,3)).text,'x|');
+  assert.equal(run({},range(2,7)).text,'|y<BR />$abc$');
+  assert.equal(run({},range(9,12)).text,'$abc$<br>z');
+});
+

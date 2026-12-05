@@ -23,3 +23,44 @@ test('shared region invalidation equals full revision/context/retirement oracle'
  apply({changes:{from:0,insert:'x\n'}});
  const line=state.doc.line(state.doc.lines-1);apply({changes:{from:line.from,to:line.to+1,insert:''}});
 });
+
+test('an insertion preserves only unambiguous exact or source-owned boundary successors',async()=>{
+ const {EditorState,StateField,StateEffect}=await import(url('dsh-markpilot/node_modules/@codemirror/state/dist/index.js'));
+ const {createRegionIndex}=await import(url('dsh-markpilot/src-cm6/region-index.js'));
+ const raw=(kind,from,to)=>({kind,from,to,form:'plain',content:'v',sourceOwned:kind==='code',context:{key:'a'}});
+ const set=StateEffect.define();
+ const rows=StateField.define({
+   create:()=>[raw('math',2,8),raw('math',32,39),raw('code',12,24)],
+   update(value,tr){const e=tr.effects.find(e=>e.is(set));return e?e.value:value;}
+ });
+ const field=createRegionIndex(s=>s.field(rows),[rows]);
+ let state=EditorState.create({doc:' '.repeat(50),extensions:[rows,field]});
+ function insert(at,adapt=r=>r){
+   const old=state.field(field),changes=state.changes({from:at,insert:'x'});
+   const next=state.field(rows).map(r=>({...r,from:changes.mapPos(r.from,1),to:changes.mapPos(r.to,-1)}));
+   state=state.update({changes,effects:set.of(adapt(next))}).state;
+   return {old,now:state.field(field)};
+ }
+ const ids=i=>i.regions.map(r=>r.id);
+ let pair=insert(4,r=>[{...r[0],content:'changed',context:{key:'b'}},r[1],r[2]]);
+ assert.deepEqual(ids(pair.now),ids(pair.old));
+ const first=pair.now.byKind.get('math')[0],source=pair.now.byKind.get('code')[0];
+ assert.equal(first.revision,1);assert.equal(first.contextVersion,1);
+ assert.deepEqual([...pair.now.invalidated],[first.id]);
+ pair=insert(source.to,r=>[r[1],r[0],{...r[2],to:r[2].to+1}]);
+ assert.deepEqual(ids(pair.now),ids(pair.old),'raw reorder and literal end growth retain their owners');
+ assert.equal(pair.now.byId.get(source.id).revision,1);
+ assert.deepEqual([...pair.now.invalidated],[source.id]);
+ const atom=pair.now.byKind.get('math')[0];
+ pair=insert(atom.to,r=>r.map(s=>s.from===atom.from?{...s,to:s.to+1}:s));
+ const grown=pair.now.byKind.get('math')[0];
+ assert.notEqual(grown.id,atom.id,'a semantic atom has no literal right-end fallback');
+ assert.deepEqual([...pair.now.invalidated].sort(),[grown.id,atom.id].sort());
+ pair=insert(0,r=>[r[1],{...r[1]},r[2]]);
+ const duplicates=pair.now.byKind.get('math');
+ assert(duplicates.every(r=>!pair.old.byId.has(r.id)),'ambiguous current rows have new ids');
+ assert(pair.old.byKind.get('math').every(r=>pair.now.invalidated.has(r.id)),'unmatched old owners retire');
+ pair=insert(0);
+ assert(pair.now.byKind.get('math').every(r=>!pair.old.byId.has(r.id)),'ambiguous prior rows cannot lend identity');
+ assert(pair.old.byKind.get('math').every(r=>pair.now.invalidated.has(r.id)));
+});

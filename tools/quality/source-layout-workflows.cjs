@@ -60,10 +60,10 @@ async function enter(p,verifyPointer=true){
   const prefix=document.createRange();prefix.selectNodeContents(edit);prefix.setEnd(hit.startContainer,hit.startOffset);
   const fragment=prefix.cloneContents(),walker=document.createTreeWalker(fragment,NodeFilter.SHOW_TEXT);let node,expectedDOM=0;
   while(node=walker.nextNode())expectedDOM+=node.textContent.length;
-  const from=Number(td.dataset.mpFrom),to=Number(td.dataset.mpTo),raw=v.state.doc.sliceString(from,to);let sourceOffset=0,displayOffset=0;
-  while(displayOffset<expectedDOM){sourceOffset+=raw[sourceOffset]==='\\'&&raw[sourceOffset+1]==='|'?2:1;displayOffset++;}
-  return {event,clamped:{x,y},rect:rect.toJSON(),expectedDOM,expectedSource:from+sourceOffset,raw};
+  const from=Number(td.dataset.mpFrom),to=Number(td.dataset.mpTo),raw=v.state.doc.sliceString(from,to);
+  return {event,clamped:{x,y},rect:rect.toJSON(),expectedDOM,from,raw,visibleText:edit.textContent};
  });
+ entry.expectedSource=entry.from+fixtureMap(entry.raw,entry.expectedDOM,entry.visibleText);
  const actual=await read(p);actual.entryRuler=entry;
  await p.evaluate(entry=>{window.__sourceLayoutEntryRuler=entry;window.__sourceLayoutEvents.push({phase:'cell-entry-ruler',...entry});},entry);
  assert.deepEqual(actual.domSelection,{anchor:entry.expectedDOM,head:entry.expectedDOM},'initial native click matches independent live DOM hit');
@@ -109,8 +109,18 @@ async function visiblePoint(p,offset){
 async function clickOffset(p,offset){const q=await visiblePoint(p,offset);await p.mouse.click(q.x,q.y,{delay:65});await sleep(100);return q;}
 function visibleCaret(s){const r=s.domCaret,v=s.scrollViewport;assert(r&&r.height>0,'native cell caret has real geometry');assert(r.left>=v.left-1&&r.right<=v.right+1&&r.top>=v.top-1&&r.bottom<=v.bottom+1,'editing caret remains inside owning visible viewport');}
 function codepointBoundaries(text){let n=0;return[0,...Array.from(text,c=>(n+=c.length))];}
-// Independent map, fixed synthetic fixture: each escaped pipe consumes one extra source code unit.
-function fixtureMap(source,displayOffset){let i=0,j=0;while(j<displayOffset){i+=source[i]==='\\'&&source[i+1]==='|'?2:1;j++;}return i;}
+// These plain-text fixtures expose cell content while preserving horizontal pipe padding in Markdown.
+function fixtureMap(source, displayOffset, visibleText) {
+ const first = source.search(/[^ \t]/);
+ // An empty cell inserts after its first alignment character, between the two pipe paddings.
+ const start = first < 0 ? Math.min(source.length, 1) : first;
+ const body = first < 0 ? '' : source.slice(start).replace(/[ \t]+$/, '');
+ const token = /\\\||<br\s*\/?>|[\s\S]/gi;
+ const units = Array.from(body.matchAll(token), m => m[0]);
+ assert.equal(visibleText, units.map(s => s.length === 1 ? s : s === '\\|' ? '|' : '\n').join(''), 'visible cell content agrees with the original Markdown');
+ assert(Number.isInteger(displayOffset) && displayOffset >= 0 && displayOffset <= visibleText.length, 'valid visible UTF-16 boundary');
+ return start + units.slice(0, displayOffset).join('').length;
+}
 async function main(){
  const o=args(process.argv.slice(2));assert(o.exe&&o['expected-sha256'],'packaged --exe and --expected-sha256 required');
  const dir=outputDir(o.out,'source-layout-workflows'),release=acquireSlot();let run;
@@ -132,7 +142,7 @@ async function main(){
    // First, middle, last of the full wrapped source block; coordinates never set selection.
    for(const off of [...new Set([0,middle,s.cellText.length])]){
     await phase(p,'offset-'+off);const target=await clickOffset(p,off);s=await capture(p,c,'offset-'+off);c.trace.push({target});
-    assert.equal(s.domSelection.head,off,'native multiline DOM endpoint');assert.equal(s.selection.head,baseFrom+fixtureMap(raw,off),'UTF16 source codec endpoint including raw whitespace');assert.equal(s.selection.anchor,s.selection.head);
+    assert.equal(s.domSelection.head,off,'native multiline DOM endpoint');assert.equal(s.selection.head,baseFrom+fixtureMap(raw,off,s.cellText),'visible UTF-16 caret maps inside the padded source cell');assert.equal(s.selection.anchor,s.selection.head);
    }
    // Native keyboard edit, exact independent source model, Undo / Redo, manual save.
    await keys(p,'End',true);s=await read(p);const at=s.selection.head,E1=E0.slice(0,at)+'R'+E0.slice(at);
@@ -178,9 +188,9 @@ async function main(){
    await phase(p,'doubleclick');const q=await visiblePoint(p,2);await p.mouse.click(q.x,q.y,{clickCount:1,delay:65});await sleep(80);await p.mouse.click(q.x,q.y,{clickCount:2,delay:65});await sleep(120);let s=await capture(p,c,'doubleclick');
    const wordStart=s.cellText.indexOf('WORD'),wordFrom=Math.min(s.domSelection.anchor,s.domSelection.head),wordTo=Math.max(s.domSelection.anchor,s.domSelection.head);assert.equal(wordFrom,wordStart,'native doubleclick starts at word');assert([wordStart+4,wordStart+5].includes(wordTo),'native word may include its following space');assert.equal(s.cellText.slice(wordFrom,wordTo).trimEnd(),'WORD');assert(s.events.some(e=>e.type==='dblclick'&&e.detail===2&&e.trusted));
    const begin=5,end=12,initial=await read(p),raw=E0.slice(initial.cellFrom,initial.cellTo),bounds=codepointBoundaries(initial.cellText);assert(bounds.includes(begin)&&bounds.includes(end),'gesture endpoints are complete codepoint boundaries');c.gesture={begin,end,raw,display:initial.cellText};
-   await clickOffset(p,begin);await phase(p,'shift-click');const target=await visiblePoint(p,end);await p.keyboard.down('Shift');try{await p.mouse.click(target.x,target.y,{delay:65});}finally{await p.keyboard.up('Shift');}await sleep(120);s=await capture(p,c,'shift-click');assert.equal(s.domSelection.anchor,begin);assert.equal(s.domSelection.head,end);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,begin));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,end));
+   await clickOffset(p,begin);await phase(p,'shift-click');const target=await visiblePoint(p,end);await p.keyboard.down('Shift');try{await p.mouse.click(target.x,target.y,{delay:65});}finally{await p.keyboard.up('Shift');}await sleep(120);s=await capture(p,c,'shift-click');assert.equal(s.domSelection.anchor,begin);assert.equal(s.domSelection.head,end);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,begin,s.cellText));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,end,s.cellText));
    // Collapse using an actual click, then native down / six live moves / up.
-   await visiblePoint(p,end);await clickOffset(p,begin);await phase(p,'drag');const start=await point(p,begin);await p.mouse.move(start.x,start.y);await p.mouse.down({clickCount:1});for(const at of bounds.filter(n=>n>begin&&n<=end)){const t=await point(p,at),v=(await read(p)).scrollViewport;assert(t.x>=v.left&&t.x<=v.right&&t.rect.top>=v.top&&t.rect.bottom<=v.bottom,'drag endpoint remains live and visible');await p.mouse.move(t.x,t.y);await sleep(30);}await p.mouse.up();await sleep(120);s=await capture(p,c,'drag');assert.equal(s.domSelection.anchor,begin);assert.equal(s.domSelection.head,end);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,begin));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,end),'emoji and escaped pipe use independent raw codec');assert(s.events.filter(e=>e.phase==='drag'&&e.type==='mousemove'&&e.trusted&&e.buttons===1).length>=4);
+   await visiblePoint(p,end);await clickOffset(p,begin);await phase(p,'drag');const start=await point(p,begin);await p.mouse.move(start.x,start.y);await p.mouse.down({clickCount:1});for(const at of bounds.filter(n=>n>begin&&n<=end)){const t=await point(p,at),v=(await read(p)).scrollViewport;assert(t.x>=v.left&&t.x<=v.right&&t.rect.top>=v.top&&t.rect.bottom<=v.bottom,'drag endpoint remains live and visible');await p.mouse.move(t.x,t.y);await sleep(30);}await p.mouse.up();await sleep(120);s=await capture(p,c,'drag');assert.equal(s.domSelection.anchor,begin);assert.equal(s.domSelection.head,end);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,begin,s.cellText));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,end,s.cellText),'emoji and escaped pipe use independent raw codec');assert(s.events.filter(e=>e.phase==='drag'&&e.type==='mousemove'&&e.trusted&&e.buttons===1).length>=4);
    await keys(p,'Shift+ArrowRight',true);await capture(p,c,'drag-shift-key');
    await clickOffset(p,0);await keys(p,'Shift+ArrowRight',true);s=await read(p);let E=s.text.slice(0,s.selection.anchor)+'中'+s.text.slice(s.selection.head);await insert(p,'中',true);assert.equal((await read(p)).text,E);await capture(p,c,'equal-length-wide');
    await keys(p,'Control+z',true);assert.equal((await read(p)).text,E0);

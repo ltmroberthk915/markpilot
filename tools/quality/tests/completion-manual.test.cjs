@@ -45,3 +45,36 @@ test('an intervening edit that retires the token makes its completion ineligible
   assert.equal(menu('\\frac'),false);
   assert.equal(view.state.doc.toString(),'fresh');
 });
+
+test('ordinary typing skips the menu frame and editing a live command still schedules it', async () => {
+  const {EditorState} = await load('node_modules/@codemirror/state/dist/index.js');
+  const source = fs.readFileSync(path.join(project, 'src-cm6/completion.js'), 'utf8');
+  const body = parse(source, {ecmaVersion:'latest', sourceType:'module'}).body;
+  const code = body.filter(node => node.type !== 'ImportDeclaration').map(node =>
+    node.type === 'ExportNamedDeclaration'
+      ? source.slice(node.declaration.start, node.declaration.end)
+      : source.slice(node.start, node.end)).join('\n');
+  const frames = new Set();
+  let serial = 0;
+  const plugin = new Function('Prec', 'keymap', 'ViewPlugin', 'requestAnimationFrame', 'cancelAnimationFrame',
+    code + '\nreturn mathCompletion()[1];')(
+    {highest: value => value}, {of: value => value}, {fromClass: cls => cls},
+    () => { frames.add(++serial); return serial; }, id => frames.delete(id));
+  const view = {};
+  const menu = new plugin(view);
+  function edit(text, selection = {anchor:text.length}) {
+    view.state = EditorState.create({doc:text, selection});
+    menu.update({state:view.state, view, docChanged:true});
+    return frames.size;
+  }
+  assert.equal(edit('$tx'), 0);
+  assert.equal(edit('普通中文'), 0);
+  assert.equal(edit('正文 /ta'), 1);
+  assert.equal(edit('正文 /ta.'), 0);
+  assert.equal(edit('$\\fr'), 1);
+  assert.equal(edit('$\\fr', {anchor:2,head:4}), 0);
+  assert.equal(edit('x'.repeat(48)), 0);
+  assert.equal(edit('$\\'+'A'.repeat(49)), 1);
+  assert.equal(edit(''), 0);
+  menu.destroy();
+});

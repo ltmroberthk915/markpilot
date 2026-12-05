@@ -56,6 +56,7 @@ console.log('· esbuild = ' + ESBUILD_BIN);
    ③ --minify：与内部构建同口径 ✓（不开的话产物 hash 对不上，无法做等价性核对 ✗）。 */
 const ENGINE_DIR = path.join(ROOT, 'dsh-markpilot');
 execFileSync(process.execPath, [path.join(SHELL, 'scripts/build-native.cjs')], { cwd: ROOT, stdio: 'inherit', windowsHide: true });
+require(path.join(SHELL, 'scripts/build-opening-wheel.cjs')).buildOpeningWheel(SHELL);
 fs.copyFileSync(path.join(ENGINE_DIR, 'src-cm6/font-preferences.cjs'), path.join(SHELL, 'shell/font-preferences.cjs'));
 fs.copyFileSync(path.join(ENGINE_DIR, 'src-cm6/data-images.cjs'), path.join(SHELL, 'shell/data-images.cjs'));
 // Rebuild the maintained source-map renderer and all matching font/CSS assets
@@ -82,6 +83,8 @@ execFileSync(process.execPath, [
   '--outfile=' + WORKER_OUT, '--minify', '--log-level=error',
 ], { cwd: ENGINE_DIR, stdio: ['ignore', 'ignore', 'pipe'] });
 console.log('· 后台解析包 ' + sha16(WORKER_OUT) + '  ' + fs.statSync(WORKER_OUT).size + ' B');
+fs.copyFileSync(path.join(ENGINE_DIR, 'src-cm6/scroll-font-worker.js'),
+  path.join(SHELL, 'renderer/cm6/scroll-font-worker.js'));
 
 // Node's SaveAs and the renderer use the same fenced-code/image source parser.
 const IMAGES_SRC = path.join(ENGINE_DIR, 'src-cm6', 'resource-images.js');

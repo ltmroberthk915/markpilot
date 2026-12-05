@@ -211,3 +211,24 @@ async function main() {
   assert(pass >= 82, 'all seeded and history invariants executed');
 }
 test('region identities, directed ranges, native history, and mount publication survive real ChangeSets', main);
+
+test('nested region queries keep the enclosing display after shorter inline siblings', async () => {
+  const { EditorState } = await import(CM('state/dist/index.js'));
+  const { createRegionIndex, regionAt, regionsBetween } = await import(LOCAL('region-index.js'));
+  const field = createRegionIndex(() => [
+    ['display', 1, 20], ['first', 2, 5], ['second', 8, 12], ['next', 20, 22],
+  ].map(([form, from, to]) => ({ kind: 'math', form, from, to, context: { key: 'r' } })));
+  const index = EditorState.create({ doc: 'x'.repeat(23), extensions: [field] }).field(field);
+  const at = (p, inclusive) => regionAt(index, p, 'math', inclusive)?.form;
+  const between = (a, b) => regionsBetween(index, a, b, 'math').map(r => r.form);
+  assert.equal(at(6, true), 'display');
+  assert.equal(at(8, true), 'second');
+  assert.equal(at(8, false), 'display');
+  assert.equal(at(12, false), 'display');
+  assert.equal(at(20, true), 'next');
+  assert.equal(at(20, false), undefined);
+  assert.deepEqual(between(6, 8), ['display', 'second']);
+  assert.deepEqual(between(12, 20), ['display', 'second', 'next']);
+  assert.deepEqual(between(15, 15), ['display']);
+  assert.deepEqual(between(23, 23), []);
+});

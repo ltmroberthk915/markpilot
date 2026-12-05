@@ -1,6 +1,7 @@
 // preload：把壳能力以最小面积暴露给渲染进程（contextIsolation 开启，无 nodeIntegration）。
 'use strict';
 const { contextBridge, ipcRenderer, webUtils, webFrame } = require('electron');
+if (process.platform === 'win32' && process.isMainFrame) require('./shell/opening-wheel-paint.cjs')(ipcRenderer);
 
 /* MP_COPY_INTENT_BEGIN */
 const imageSourceHash = plain => require('node:crypto').createHash('sha256').update(plain, 'utf16le').digest('hex');
@@ -90,7 +91,7 @@ contextBridge.exposeInMainWorld('mpHost', {
   info: () => ipcRenderer.invoke('app:info'),
   health: () => ipcRenderer.invoke('app:health'),
   currentDoc: () => ipcRenderer.invoke('doc:current'),
-  docReady: () => ipcRenderer.invoke('doc:ready'),
+  docReady: delivery => ipcRenderer.invoke('doc:ready', delivery === 'startup-reply' ? delivery : undefined),
   open: () => ipcRenderer.invoke('file:open'),
   openPath: (p) => ipcRenderer.invoke('file:openPath', p),
   // A constant-time metadata commit, used only inside one renderer turn after

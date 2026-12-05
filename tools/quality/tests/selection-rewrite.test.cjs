@@ -255,6 +255,96 @@ async function harness({ text = '这是一段需要润色的文字。', anchor =
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+test('段落审阅在原始 UTF-16 坐标提交稀疏改动，保留中间公式', async () => {
+  const original = '甲😀，旧说 $x_i$。\n\n第二段，旧结论。';
+  const suggestion = original.replace('旧说', '新说').replace('旧结论', '新结论');
+  const h = await harness({ text: original, anchor: original.length, head: 0,
+    reply: async () => ({ ok: true, text: suggestion }) });
+  try {
+    h.api.open(); await flush();
+    const { panel } = h.api._internals.peek();
+    assert.equal(panel.choices.length, 2);
+    panel.choices[1].click();
+    assert.equal(panel.choices[1].getAttribute('aria-pressed'), 'false');
+    panel.choices[0].click();
+    assert.equal(h.api.accept(), false);
+    panel.choices[0].click();
+    const dispatch = h.view.dispatch.bind(h.view), touched = [];
+    h.view.dispatch = tr => {
+      tr.changes.iterChangedRanges((a, b) => touched.push([a, b]));
+      dispatch(tr);
+    };
+    assert.equal(h.api.accept(), true);
+    assert.deepEqual(touched, [[original.indexOf('旧'), original.indexOf('旧') + 1]]);
+    assert.equal(h.view.state.doc.toString(), original.replace('旧说', '新说'));
+    h.view.dispatch = dispatch;
+    assert.equal(h.cmdMod.undo(h.view), true);
+    assert.equal(h.view.state.doc.toString(), original);
+    assert.equal(h.view.state.selection.main.anchor, original.length);
+  } finally { h.restore(); }
+});
+
+test('只有原文和建议共同保留的段界可拆，同一公式和结构编辑共用决定', async () => {
+  const [kernel] = await MODULES;
+  const source = '甲第一行\n\n乙第二行\n\n丙第三行';
+  const after = source.replace('甲', '一').replace('乙', '二').replace('丙', '三');
+  const plan = kernel.planRewrite(source, after, pos => pos > source.indexOf('乙'));
+  assert.deepEqual(plan.blocks.map(b => b.group), [0, 1]);
+  assert.equal(plan.blocks[0].runs.map(run => run.before).join(''), '甲第一行\n\n乙第二行');
+  for (const [a,b] of [['$x$ 与旧证\n\n旧结论', '$$x$$ 与新证\n\n新结论'],
+    ['甲第一行\n\n乙第二行', '甲新行\n乙新行'],
+    ['阅读[详见][old]\n\n[old]: /chapter', '阅读[详见][new]\n\n[new]: /chapter'],
+    ['公式 $x\\label{old}$\n\n见 \\eqref{old}', '公式 $x\\label{new}$\n\n见 \\eqref{new}']]) {
+    assert.equal(kernel.planRewrite(a, b, () => true).groups, 1);
+  }
+  assert.equal(kernel.planRewrite('甲旧\\eqref{fixed}\n\n乙旧', '甲新\\eqref{fixed}\n\n乙新', () => true).groups, 2);
+  const many = Array.from({length:200}, (_,i) => '相同公式 $x_'+i+'$ 及上下标').join('\n\n');
+  const big = '甲旧\n\n' + many + '\n\n乙旧';
+  const selective = kernel.planRewrite(big, big.replaceAll('旧', '新'), () => true);
+  assert.deepEqual(selective.blocks.flatMap(b => b.changes), [
+    { from: 1, to: 2, insert: '新' }, { from: big.length - 1, to: big.length, insert: '新' },
+  ]);
+});
+
+test('大文末选区在未改正文时巡检一百次只读一次选区文本', async () => {
+  const prefix = '上一页 $x$。\n'.repeat(14000), last = '最后一段';
+  const h = await harness({ text: prefix + last, anchor: prefix.length, head: prefix.length + last.length,
+    reply: async () => ({ ok: true, text: '最后一节' }) });
+  try {
+    const doc = h.view.state.doc, ranges = [], read = doc.sliceString.bind(doc);
+    doc.sliceString = (from, to) => { ranges.push([from, to]); return read(from, to); };
+    h.api.open(); await flush();
+    for (let i=0; i<100; i++) h.api.onDocChange();
+    assert.deepEqual(ranges, [[prefix.length, prefix.length + last.length]]);
+    assert.equal(h.api.state().phase, 'ready');
+  } finally { h.restore(); }
+});
+
+test('事务过滤拒绝时正文与历史完整，面板继续保留决定', async () => {
+  const h = await harness({ text: '甲旧乙', anchor: 0, head: 3,
+    reply: async () => ({ok:true, text:'甲新乙'}) });
+  try {
+    h.view.dispatch({effects: h.stateMod.StateEffect.appendConfig.of(
+      h.stateMod.EditorState.transactionFilter.of(tr => tr.docChanged ? [] : tr))});
+    h.api.open(); await flush();
+    assert.equal(h.api.accept(), false);
+    assert.equal(h.api.state().phase, 'ready');
+    assert.equal(h.view.state.doc.toString(), '甲旧乙');
+    assert.equal(h.cmdMod.undo(h.view), false);
+  } finally { h.restore(); }
+});
+
+test('超长空白选区仍提示未选择正文，普通超长选区不被物化', async () => {
+  for (const [text, outcome] of [[' \n'.repeat(13000), 'no-selection'], ['字'.repeat(25000), 'too-long']]) {
+    const h = await harness({ text, anchor: 0, head: text.length });
+    try {
+      h.view.state.doc.sliceString = () => { throw new Error('oversize selection materialized'); };
+      assert.equal(h.api.open(), outcome);
+      assert.equal(h.calls.length, 0);
+    } finally { h.restore(); }
+  }
+});
+
 /* ═════════════════════ 纯函数：词级 diff ═════════════════════ */
 
 test('词级 diff：中文逐字、英文按词，增删各自成段且能配成替换', async () => {

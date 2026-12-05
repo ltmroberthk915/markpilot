@@ -3,10 +3,10 @@
   "purpose": "codemirror-view-maintained-viewport-budget-and-long-line-geometry",
   "upstreamVersion": "6.43.14",
   "upstreamSha256": "73339f0c64071b55fc2d24e69ad6527a37068c2465b1fec3a50726923f3b7ea5",
-  "patch": "Public bounded viewport Facet; wrapped long-line gaps use compressed DOM coordinates and convert client lengths to CSS lengths without changing height estimates. Excess-range tolerance, scroll targets, selection viewports and BigScaler retain upstream logic",
+  "patch": "Bounded viewport Facet, zoom-aware wrapped line gaps, undecorated line metrics and an EOF reveal after a same-pass gap reflow. Covered native wheel scrolls present mounted tiles before bounded overscan. Excess-range tolerance, selection viewports and BigScaler retain upstream logic Height comparison skips certified unchanged point intervals.",
   "defaultMargin": 1000,
   "minMargin": 300,
   "maxMargin": 1000,
-  "sourceSha256": "9bc28e7b854d7efd86183771c530e862e0bc26bddbdeee89ce0e84e39c6eda1b",
+  "sourceSha256": "020a6b94a36a6f51ed5c4ec57ccf7371f9389d4ecede384dcbff9fa169a71b6f",
   "licenseSha256": "05c6130cda97e7600ca91427a41e8a065efcf82365fc0293e7de80faec494c07"
 }

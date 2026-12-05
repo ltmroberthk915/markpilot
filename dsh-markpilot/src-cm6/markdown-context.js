@@ -170,12 +170,41 @@ export const markdownContext = StateField.define({
   update(value, tr) {
     if (!tr.docChanged) return value;
     if (updateFrontMatter(tr) || needsScan(tr,value)) return scanContext(tr.state.doc,value,tr.changes);
-    const map = p => tr.changes.mapPos(p, 1);
-    const parents=new Map(value.containers.map(c=>[c,{...c,from:map(c.from),to:map(c.to)}]));
-    for(const [old,c] of parents)c.parent=parents.get(old.parent)||null;
-    return { ...value, rebuilt: false, containers:[...parents.values()], records:value.records.map(r=>({...r,from:tr.changes.mapPos(r.from,-1),to:map(r.to),path:r.path.map(p=>parents.get(p))})), blocks: value.blocks.map(b => {
-      const to = map(b.to), openTo = map(b.openTo);
-      return { ...b, from: map(b.from), syntaxFrom: map(b.syntaxFrom), to, openTo, bodyFrom: Math.min(openTo + 1, to), closeFrom: b.closeFrom == null ? null : map(b.closeFrom) };
+    let count = 0, at = -1, size = 0;
+    tr.changes.iterChangedRanges((a, b, c, d) => {
+      count++;
+      if (a === b && a === c) { at = a; size = d - c; }
+    });
+    const insertion = count === 1 && size > 0;
+    const map = insertion ? p => p < at ? p : p + size : p => tr.changes.mapPos(p, 1);
+    const mapStart = insertion ? p => p <= at ? p : p + size : p => tr.changes.mapPos(p, -1);
+    // Ancestors precede their children in scanFenceLines. A record before an
+    // edit can still need a new path if one of its parents spans the edit.
+    const translated = new Map();
+    const containers = value.containers.map(c => {
+      const from = map(c.from), to = map(c.to), parent = translated.get(c.parent) || c.parent;
+      if (from === c.from && to === c.to && parent === c.parent) return c;
+      const next = {...c, from, to, parent};
+      translated.set(c, next);
+      return next;
+    });
+    const records = value.records.map(r => {
+      const from = mapStart(r.from), to = map(r.to);
+      let path = r.path;
+      for (let i = 0; i < r.path.length; i++) {
+        const parent = translated.get(r.path[i]);
+        if (!parent) continue;
+        if (path === r.path) path = r.path.slice();
+        path[i] = parent;
+      }
+      return from === r.from && to === r.to && path === r.path ? r : {...r, from, to, path};
+    });
+    return { ...value, rebuilt: false, containers, records, blocks: value.blocks.map(b => {
+      const from = map(b.from), to = map(b.to), openTo = map(b.openTo);
+      const syntaxFrom = map(b.syntaxFrom), closeFrom = b.closeFrom == null ? null : map(b.closeFrom);
+      const bodyFrom = Math.min(openTo + 1, to);
+      return from === b.from && to === b.to && openTo === b.openTo && syntaxFrom === b.syntaxFrom &&
+        closeFrom === b.closeFrom && bodyFrom === b.bodyFrom ? b : {...b, from, to, openTo, syntaxFrom, closeFrom, bodyFrom};
     }) };
   },
 });

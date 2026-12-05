@@ -484,6 +484,8 @@ window.mpPrepareOpen = async ({ requestId }) => {
   if (!booted || !ticket) return { ok: false, code: 'MP_COMPOSING' };
   const pending = pendingOpen = { requestId, documentId, ticket, engine };
   if (!(await syncDirty()) || pendingOpen !== pending || !engine.commands.valid(ticket, { intent: false })) return { ok: false, code: 'MP_OPEN_STALE' };
+  // Capture the outgoing source anchor while the main process still owns this document.
+  flushReadingPosition('open');
   return { ok: true, documentId, revision };
 };
 window.mpCancelOpen = ({ requestId }) => { if (pendingOpen?.requestId === requestId) pendingOpen = null; };
@@ -497,6 +499,7 @@ function commitOpenedDoc(payload) {
   }
   // Final ticket check, metadata adoption, and source application occupy this
   // one synchronous turn. Input cannot fall into an acceptance/apply gap.
+  flushReadingPosition('open-commit');
   const accepted = window.mpHost.commitOpen({ requestId: payload.requestId, documentId, phase: 'adopt' });
   if (!accepted?.ok) return false;
   let checkpoint;
@@ -862,7 +865,9 @@ function handleUp(type, content) {
       // Starting a window reads the existing session, including its blank identity.
       // Only an explicit new-document command may reset an in-flight file load.
       window.__mpDbg.init = (window.__mpDbg.init || 0) + 1;
-      window.mpHost.docReady()
+      // The returned snapshot owns startup. A late duplicate doc event would
+      // enter replaceDocument and could overwrite the first local edit.
+      window.mpHost.docReady('startup-reply')
         .then(doc => {
           if (!booted && doc?.documentId) applyDoc(doc.text, doc.filePath, doc.documentId, doc.revision);
         })

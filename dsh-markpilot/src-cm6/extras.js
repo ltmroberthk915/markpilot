@@ -3528,6 +3528,9 @@ export function installExtras(deps) {
       { id: 'alpha', k: '--mp-float-alpha', label: '不透明度', def: 65, min: 0, max: 100, fmt: (v) => v + '%' },
       { id: 'blur', k: '--mp-float-blur', label: '背景模糊', def: 7, min: 0, max: 24, fmt: (v) => v + 'px' },
     ] },
+    { key: 'rewrite', name: 'AI 润色审阅框', hint: '0% 为完全透明，100% 为不透明', items: [
+      { id: 'alpha', k: '--mp-rewrite-alpha', label: '背景不透明度', def: 100, min: 0, max: 100, fmt: (v) => v + '%' },
+    ] },
     { key: 'outline', name: '大纲面板', hint: '浮层与侧边停靠共用同一组参数', items: [
       { id: 'alpha', k: '--mp-outline-alpha', label: '不透明度', def: 78, min: 20, max: 100, fmt: (v) => v + '%' },
       /* 【表格浮动条·2026-10-09】用户要求透明度可调；与工具岛/大纲各自独立。 */

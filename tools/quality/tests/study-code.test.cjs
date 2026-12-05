@@ -77,7 +77,8 @@ async function projectInline(source, math=[]) {
   const a=file.indexOf('function scanInlineMarks('),b=file.indexOf('const inlineMarksField',a);
   assert(h0>=0&&h1>h0&&a>=0&&b>a,'main.js public annotation extraction anchors');
   const {Text}=await cm,plan=await moduleAt(path.join(project,'src-cm6/edit-plan.js')),context=await moduleAt(path.join(project,'src-cm6/markdown-context.js'));
-  const helpers={...await inline,...plan,...context,tableLead:context.quoteLead,scanImageMarks:()=>[]};
+  const {frontMatterOf}=await moduleAt(path.join(engine,'frontmatter.js'));
+  const helpers={frontMatterOf,...await inline,...plan,...context,tableLead:context.quoteLead,scanImageMarks:()=>[]};
   helpers.inlineCodeSpans=(await inline).inlineCodeSpans;
   const scan=new Function(...Object.keys(helpers),file.slice(h0,h1)+'\n'+file.slice(a,b)+'\nreturn scanInlineMarks;')(...Object.values(helpers));
   const {analyzePublic}=await publicMarkdown;

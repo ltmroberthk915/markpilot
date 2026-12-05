@@ -20,6 +20,12 @@ function generate(){
  const anchor='class ViewState {';assert.equal(text.split(anchor).length-1,1);text=text.replace(anchor,declaration+anchor);
  const publicAnchor='EditorView.scrollMargins =';assert.equal(text.split(publicAnchor).length-1,1);
  text=text.replace(publicAnchor,'EditorView.viewportMargin = viewportMargin;\n'+publicAnchor);
+ // Only an undecorated line represents the base typography used to estimate
+ // unmeasured rows. A short heading or code line can be twice as tall. When
+ // no such line is mounted, use upstream's neutral measurement element.
+ const sampleLine='if (tile.isLine() && tile.children.length && tile.length <= 20)';
+ assert.equal(text.split(sampleLine).length-1,1);
+ text=text.replace(sampleLine,'if (tile.isLine() && tile.attrs === lineBaseAttrs && tile.children.length && tile.length <= 20)');
  // viewportLines are already in compressed DOM/client coordinates. The global
  // visibleTop/Bottom getters deliberately remain in height-map coordinates.
  const gapBegin=text.indexOf('    ensureLineGaps(current, mayMeasure) {'),gapEnd=text.indexOf('    gapSize(line, from, to, structure) {',gapBegin);
@@ -43,12 +49,54 @@ function generate(){
  ];
  for(const [from,to] of replacements){assert.equal(widget.split(from).length-1,1,from);widget=widget.replace(from,to);}
  text=text.slice(0,widgetBegin)+widget+text.slice(widgetEnd);
+ // A cold long wrapped line can replace its gap and grow again after the
+ // first EOF reveal. Keep the target only inside this synchronous measure.
+ const measureStart=text.indexOf('    measure(flush = true) {'),measureEnd=text.indexOf('    get themeClasses()',measureStart);
+ assert(measureStart>=0&&measureEnd>measureStart);
+ let measurement=text.slice(measureStart,measureEnd);
+ const edits=[
+  ['        let updated = null;', '        let updated = null, wrappedEnd = null;'],
+  ['                            this.docView.scrollIntoView(this.viewState.scrollTarget);',
+`                            const target = this.viewState.scrollTarget;
+                            const handled = this.docView.scrollIntoView(target);
+                            if (!handled && !target.isSnapshot && target.y == "nearest" && target.x == "nearest" &&
+                                target.range.empty && target.range.head == this.state.doc.length &&
+                                target.range.head == this.state.selection.main.head && this.hasFocus &&
+                                this.viewState.heightOracle.lineWrapping && this.viewState.lineGaps.length) {
+                                wrappedEnd = { target, state: this.state, gaps: this.viewState.lineGaps,
+                                    height: this.viewState.heightMap.height };
+                            }
+                            else wrappedEnd = null;`],
+  ['                        else {\n                            let newAnchorHeight',
+`                        else if (wrappedEnd && this.state == wrappedEnd.state && this.hasFocus &&
+                            this.viewState.lineGaps != wrappedEnd.gaps &&
+                            Math.abs(this.viewState.heightMap.height - wrappedEnd.height) > 1) {
+                            // Reuse the original caret side and scroll margins. Feeding this back
+                            // into getViewport would restore the obsolete gap that caused the shift.
+                            const target = wrappedEnd.target;
+                            wrappedEnd = null;
+                            this.docView.scrollIntoView(target);
+                            scrollAnchorHeight = -1;
+                            continue;
+                        }
+                        else {
+                            let newAnchorHeight`],
+ ];
+ for(const [from,to] of edits){assert.equal(measurement.split(from).length,2,'pinned EOF-measure anchor');measurement=measurement.replace(from,to);}
+ text=text.slice(0,measureStart)+measurement+text.slice(measureEnd);
+ // A clean branch has the sum of its two already-current children. Preserve
+ // the upstream traversal for measured rows, changed nodes and oracle refresh.
+ const heightBranch='        let { left, right } = this, rightStart = offset + left.length + this.break, rebalance = null;';
+ assert.equal(text.split(heightBranch).length,2,'pinned HeightMapBranch.updateHeight anchor');
+ text=text.replace(heightBranch,'        if (!force && !this.outdated && (!measured || !measured.more || measured.from > offset + this.length)) return this;\n'+heightBranch);
+ text=require('./codemirror-covered-wheel.cjs').patchCoveredWheel(text);
+ text=require('./codemirror-height-windows.cjs').patchHeightComparison(text);
  return{pkg,text,license:fs.readFileSync(path.join(upstream,'LICENSE'))};
 }
 function main(){
  const {pkg,text,license}=generate();fs.mkdirSync(output,{recursive:true});
  fs.writeFileSync(path.join(output,'view.js'),text);fs.writeFileSync(path.join(output,'LICENSE'),license);
- const manifest={schema:1,purpose:'codemirror-view-maintained-viewport-budget-and-long-line-geometry',upstreamVersion:pkg.version,upstreamSha256:expected,patch:'Public bounded viewport Facet; wrapped long-line gaps use compressed DOM coordinates and convert client lengths to CSS lengths without changing height estimates. Excess-range tolerance, scroll targets, selection viewports and BigScaler retain upstream logic',defaultMargin:1000,minMargin:300,maxMargin:1000,sourceSha256:sha(text),licenseSha256:sha(license)};
+ const manifest={schema:1,purpose:'codemirror-view-maintained-viewport-budget-and-long-line-geometry',upstreamVersion:pkg.version,upstreamSha256:expected,patch:'Bounded viewport Facet, zoom-aware wrapped line gaps, undecorated line metrics and an EOF reveal after a same-pass gap reflow. Covered native wheel scrolls present mounted tiles before bounded overscan. Excess-range tolerance, selection viewports and BigScaler retain upstream logic Height comparison skips certified unchanged point intervals.',defaultMargin:1000,minMargin:300,maxMargin:1000,sourceSha256:sha(text),licenseSha256:sha(license)};
  fs.writeFileSync(path.join(output,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');console.log(JSON.stringify(manifest));return manifest;
 }
 if(require.main===module)main();

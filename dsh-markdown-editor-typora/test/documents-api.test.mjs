@@ -71,6 +71,92 @@ test('the receipt undoes only its insertion and cannot delete identical text ret
   assert.equal((await live.readRoom(w.file)).text, 'oldlater');
 });
 
+test('review undo restores a manually erased replacement between subsequent left and right deletions', async t => {
+  const w = await makeWorld('review-gap', 'abOLDcd');
+  t.after(() => w.restore());
+  const live = new LiveDocuments({directory: w.live});
+  const member = await live.join(w.file, 'abOLDcd');
+  const host = createHost({fs: provider(w.file), liveDocuments: live, log: {warn() {}}});
+  t.after(() => host.close());
+  const read = () => host.dispatch('documents.read', {path: w.file}, MODEL_TOOL, execution(w.root));
+  const before = await read();
+  const applied = await host.dispatch('documents.applyEdits', {path: w.file, baseRevisionId: before.value.version,
+    oldString: 'OLD', newString: 'GENERATED'}, MODEL_TOOL, execution(w.root));
+  assert.ok(applied.ok);
+  let seq = 0;
+  for (const edit of [{from: 2, to: 11, insert: ''}, {from: 1, to: 2, insert: ''},
+    {from: 1, to: 2, insert: ''}, {from: 2, to: 2, insert: '手写'}]) {
+    await live.exchange(member.client, {epoch: member.epoch, version: seq + 1, seq: ++seq, changes: [edit]});
+  }
+  assert.equal((await read()).value.text, 'ad手写');
+  const undo = await host.dispatch('documents.undoGroups', {path: w.file, groupIds: [applied.value.groupId]});
+  assert.equal(undo.ok, true, JSON.stringify(undo.error));
+  assert.equal((await read()).value.text, 'aOLDd手写');
+  assert.equal(await fs.readFile(w.file, 'utf8'), 'abOLDcd');
+});
+
+test('undo tracks partial deletions of inserted text and protects a manually retyped replacement', async t => {
+  const w = await makeWorld('review-edited-span', 'left|right');
+  t.after(() => w.restore());
+  const live = new LiveDocuments({directory: w.live});
+  const member = await live.join(w.file, 'left|right');
+  const host = createHost({fs: provider(w.file), liveDocuments: live, log: {warn() {}}});
+  t.after(() => host.close());
+  const read = () => host.dispatch('documents.read', {path: w.file}, MODEL_TOOL, execution(w.root));
+  const change = async edits => host.dispatch('documents.applyEdits', {path: w.file, edits,
+    baseRevisionId: (await read()).value.version}, MODEL_TOOL, execution(w.root));
+  let seq = 0;
+  async function type(changes) {
+    await live.exchange(member.client, {epoch: member.epoch, version: (await live.readRoom(w.file)).version, seq: ++seq, changes});
+  }
+  const undo = groupId => host.dispatch('documents.undoGroups', {path: w.file, groupIds: [groupId]});
+  const inserted = await change([{from: 5, to: 5, insert: '甲乙丙丁'}]);
+  assert.ok(inserted.ok);
+  await type([{from: 6, to: 8, insert: ''}, {from: 14, to: 14, insert: '!'}]);
+  assert.equal((await read()).value.text, 'left|甲丁right!');
+  assert.equal((await undo(inserted.value.groupId)).ok, true);
+  assert.equal((await read()).value.text, 'left|right!');
+
+  const replaced = await change([{from: 0, to: 4, insert: 'LEFT'}]);
+  assert.ok(replaced.ok);
+  await type([{from: 1, to: 3, insert: '我写的'}]);
+  assert.equal((await undo(replaced.value.groupId)).error.reason, 'intervening-overlap');
+  assert.equal((await read()).value.text, 'L我写的T|right!');
+  await type([{from: 1, to: 4, insert: 'EF'}]);
+  assert.equal((await undo(replaced.value.groupId)).error.reason, 'intervening-overlap');
+  assert.equal((await read()).value.text, 'LEFT|right!');
+  const room = await live.readRoom(w.file);
+  await live.save(member.client, {epoch: member.epoch, version: room.version, text: room.text}, async () => {
+    await fs.writeFile(w.file, room.text);
+    return {ok: true};
+  });
+  await live.leave(member.client);
+  const reopened = await live.join(w.file, room.text);
+  assert.notEqual(reopened.epoch, member.epoch);
+  const staleUndo = await host.dispatch('documents.undoGroups', {path: w.file, groupIds: [replaced.value.groupId], requireRecordedHistory: true});
+  assert.equal(staleUndo.error.reason, 'epoch-changed');
+  assert.equal((await read()).value.text, 'LEFT|right!');
+});
+
+test('undo preserves adjacent manual deletions coalesced with removal of the AI result', async t => {
+  const w = await makeWorld('review-coalesced', 'preXOLDYpost');
+  t.after(() => w.restore());
+  const live = new LiveDocuments({directory: w.live});
+  const member = await live.join(w.file, 'preXOLDYpost');
+  const host = createHost({fs: provider(w.file), liveDocuments: live, log: {warn() {}}});
+  t.after(() => host.close());
+  const read = await host.dispatch('documents.read', {path: w.file}, MODEL_TOOL, execution(w.root));
+  const group = await host.dispatch('documents.applyEdits', {path: w.file, oldString: 'OLD', newString: 'GENERATED',
+    baseRevisionId: read.value.version}, MODEL_TOOL, execution(w.root));
+  await live.exchange(member.client, {epoch: member.epoch, version: 1, seq: 1, changes: [
+    {from: 0, to: 0, insert: '手写'}, {from: 3, to: 14, insert: ''},
+  ]});
+  assert.equal((await live.readRoom(w.file)).text, '手写prepost');
+  const undo = await host.dispatch('documents.undoGroups', {path: w.file, groupIds: [group.value.groupId]});
+  assert.ok(undo.ok, JSON.stringify(undo.error));
+  assert.equal((await live.readRoom(w.file)).text, '手写preOLDpost');
+});
+
 test('B3-API1 documents.read sees the live buffer and no HTTP authority can call it', async () => {
   const w = await makeWorld('read', 'hello\n');
   try {

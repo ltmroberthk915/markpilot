@@ -7,6 +7,8 @@ if(pdfWorkerArgument){require('./shell/pdf-worker').run(pdfWorkerArgument.slice(
 /* nativeImage 是「图片进剪贴板」的前置：普查实测漏了它 ⇒ 图片右键「复制图片」必然失败
    （nativeImage is not defined 被 try/catch 吞成 {ok:false}，用户看到"复制图片失败"）。 */
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeTheme, net, clipboard, nativeImage, ClipboardItem, safeStorage } = require('electron');
+if (process.platform === 'win32') app.commandLine.appendSwitch('disable-gpu-compositing');
+
 /* api44-fix-r1: Electron 44 public clipboard adaptation (allowlisted MIME items,
  * serialized native-write lane, factory DI for unit tests; no legacy API emulation,
  * no private native bindings). */
@@ -967,6 +969,7 @@ function createWindow(session = state) {   // 【文件多开·第 3 步·3a】�
       }
     });
   }
+  if (process.platform === 'win32') require('./shell/opening-wheel.cjs').attach(W);
   W.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // 「无响应」埋点：Electron/Chromium 自己判定渲染进程卡住时会发 unresponsive，恢复时发 responsive。
   // 导出这种重活最容易触发它，所以把次数与总时长记下来，供实测报告直接引用（不靠肉眼猜"卡没卡"）。
@@ -1169,9 +1172,9 @@ handle('app:health', () => ({
 /* 【文件多开·第 2 步·批 A】文档读取按**发起窗口的会话**取（sessionOf 对未注册窗口保守回落到主会话，
    所以单窗口下行为与改前逐字节一致；多窗口时各读各的）。doc:ready 的推送也改成发给**发起窗口**。 */
 handle('doc:current', e => { const S = sessionOf(e.sender); return S.filePath ? documents.metadata(S) : null; });
-handle('doc:ready', e => {
+handle('doc:ready', (e, delivery) => {
   const S = sessionOf(e.sender);
-  if (S.filePath && !S.dirty) sendTo(windowOf(e), 'doc', documents.metadata(S));
+  if (delivery !== 'startup-reply' && S.filePath && !S.dirty) sendTo(windowOf(e), 'doc', documents.metadata(S));
   return documents.metadata(S);
 });
 /* 阅读位置：路径来自 sessionOf(sender).filePath，渲染侧送来的 path 只用于陈旧校验。 */

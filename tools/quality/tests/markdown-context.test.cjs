@@ -67,6 +67,32 @@ test('ordinary source edits retain parent identities and mapped parent ranges',a
  assert.deepEqual(moved.map(p=>p.id),old.map(p=>p.id));assert.equal(moved[0].from,old[0].from+4);
 });
 
+test('mapped container paths refer to the new state and preserve completed preceding blocks', async () => {
+  const [context, { EditorState }] = await modules;
+  const text = '> before\n\n~~~js\nfirst\n~~~\n\n- > outer\n  > inner\n\n> after';
+  const state = EditorState.create({ doc: text, extensions: [context.markdownContext] });
+  const old = state.field(context.markdownContext);
+  const inner = text.indexOf('inner') + 2;
+  for (const changes of [{ from: inner, insert: '字' }, { from: inner, to: inner + 1, insert: 'ab' },
+    [{ from: inner, insert: '1' }, { from: inner + 2, insert: '22' }]]) {
+    const next = state.update({ changes }).state;
+    const mapped = next.field(context.markdownContext);
+    assert.equal(mapped.rebuilt, false);
+    assert.equal(mapped.blocks[0], old.blocks[0]);
+    assert.equal(mapped.records[0], old.records[0]);
+    const seen = new Set(mapped.containers);
+    for (const record of mapped.records) {
+      for (const ancestor of record.path) assert(seen.has(ancestor));
+      for (let i = 1; i < record.path.length; i++) assert.equal(record.path[i].parent, record.path[i - 1]);
+    }
+    const expected = context.scanStructuralContext(next.doc);
+    const positions = result => result.records.map(record => [record.from, record.to,
+      record.path.map(node => [node.kind, node.from, node.to, node.parent?.from, node.parent?.to])]);
+    assert.deepEqual(positions(mapped), positions(expected));
+  }
+  assert.equal(state.doc.toString(), text);
+});
+
 test('plain edits map code ranges; closing-tail edits and undo recompute the container', async () => {
   const [c, { EditorState }] = await modules;
   let state = EditorState.create({ doc: '- ab\n~~~\nx\n~~~\n- after', extensions: [c.markdownContext] });

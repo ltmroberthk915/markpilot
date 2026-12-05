@@ -9,7 +9,7 @@ import { createAsyncMarkdown } from './async-markdown.js';
 // - 竖切改判门：①点公式→源码落位 ②IME 三通道（中文组字/英文/混排）绿。
 // - 桥契约与 vditor 版同形（open/init/change/setValue），tab 壳与桥一行不改。
 
-import { EditorState, EditorSelection, StateField, StateEffect, Transaction, Annotation, Prec, Compartment, Text } from "@codemirror/state";
+import { EditorState, EditorSelection, StateField, StateEffect, Transaction, Annotation, Prec, Compartment, Text, Line } from "@codemirror/state";
 import { EditorView, ViewPlugin, Decoration, WidgetType, keymap, runScopeHandlers } from "@codemirror/view";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
@@ -71,13 +71,14 @@ import { fileUrlOfPath, resolveImageSource, hasImageCandidate } from './image-pa
 import { beginNativeImageTransfer, sourceImageTicket } from './image-transfer.js';
 import { imageInsertions, cancelImageInsertions } from './image-insertion.js';
 import { mappedMathSource, mathSourcePosition } from './math-source-map.js';
-import { mappedCellSource, cellSourceOffset, cellTextOffset, cellTextChange, encodeCellText, cellContentSpan, cellCaretEdge } from './cell-source-map.js';
+import { mappedCellSource, mappedEditableCell, cellSourceOffset, cellTextOffset, editedCellSourceOffset, cellTextChange, cellCaretEdge } from './cell-source-map.js';
 import { cellMathTarget, placeCellMathPreview, cellPreviewLocal, cellPreviewInteractive, cellPreviewRenderKey, cellPreviewIsCurrent, cellPreviewOnscreen } from './cell-math-preview.js';
 import { CELL_ATOM_CLASS, CELL_OPEN_ALL, cellMathParts, atomizedParts, openMathIndex, texOffsetToCell, cellSurfacePlan, surfaceMatches, planSlice } from './cell-math-projection.js';
 import { installSplit } from "./splitview.js";
 import { isEmbeddedImage, embeddedImages, protectedPayloadDecoration, protectImagePayloads, safeImagePayloadPosition } from './image-payload.js';
 import { createImageRemovalGate } from './image-removal.js';
 import { MP_TYPO, editorFontVarsCss, editorHeadingsCss, editorContentMetricsCss, editorKaiRuleCss, editorKaiStyle, exportTypoCss } from "./typography.js";
+import { scrollFontPreparation } from "./scroll-fonts.js";
 
 /* ══ 数学渲染缓存层（W1×W2 交叉确认快赢包）══
  * 旧债三笔：① widgetCache 超 2000 条 clear() 雪崩（滚动回访全量重建）；
@@ -94,6 +95,7 @@ const blockHeights = new Map(); // 块公式 tex → 实测高 px（cap 128，�
 let mathGeometryVersion = 0;
 const mathHeightKey = (tex,region) => `${mathGeometryVersion}:${region?.context.depth || 0}:${region?.context.indent || 0}:${tex}`;
 let lastLiveHeight = -1, lastLiveHeightKey = ''; // Only the current live geometry may be reused.
+const mathHtmlBudget = 4_000_000;
 let htmlBytes = 0;
 
 function renderMathHTML(tex, display) {
@@ -106,10 +108,12 @@ function renderMathHTML(tex, display) {
   /* 【换行不在这里做】缓存只存 KaTeX 的原生排版。窄列里的换行机会完全由 CSS 提供
      （见样式表里的 .mp-row .katex-html > .katex-base > .mpunct::after 规则）：
      它是浏览器原生的 content 插入，不需要 JS 解析 DOM，也不会污染这份缓存。 */
+  const size = key.length + html.length;
+  if (size > mathHtmlBudget) return html;
   htmlCache.set(key, html);
-  htmlBytes += key.length + html.length;
+  htmlBytes += size;
   for (const k of htmlCache.keys()) { // Map 迭代序＝插入序＝最旧先出
-    if (htmlBytes <= 4_000_000 && htmlCache.size <= 1024) break;
+    if (htmlBytes <= mathHtmlBudget && htmlCache.size <= 1024) break;
     htmlBytes -= k.length + htmlCache.get(k).length;
     htmlCache.delete(k);
   }
@@ -1058,7 +1062,7 @@ const mpSetPref = (id, v) => {
   if (!Number.isFinite(n)) return;
   try { localStorage.setItem("mp-pref-" + id, String(n)); } catch { /* 无存储 */ }
   if (id === 'floatAvoidance') applyFloatPreference();
-  else applyEnginePrefs();
+  else applyEnginePrefs(id);
   mpPrefNotify([id]);
 };
 const mpPrefsAll = () => { const o = {}; for (const p of MP_PREFS) o[p.id] = mpPref(p.id); return o; };
@@ -1075,18 +1079,30 @@ function mpPrefNotify(ids) {
 window.mpPrefs = { get: mpPrefsAll, set: mpSetPref, subscribe: mpPrefSubscribe, notify: mpPrefNotify };
 let mpPageRaf = 0;
 let mpAppliedPageWidthPct = null;
-/** 写三个 token：内容缩放 → zoomWrap；岛尺寸 → --mp-island-scale；版心 → --mp-page-width。
- *  版心必须等布局稳定后量宽（clientWidth），所以这里只排队，真正写值在算宽函数里。 */
-function applyEnginePrefs() {
-  mathGeometryVersion++; window.mpEngine?.commands.geometryIntent();
+let mpMeasuredPageWidth = null;
+const mpRoundPageWidth = typeof CSS !== 'undefined' && CSS.supports('width', 'round(nearest, 2px, 1px)');
+function viewportPageWidth(ratio) {
+  const width = `max(${320 * ratio}px, ${100 * ratio}vw)`;
+  return mpRoundPageWidth ? `round(nearest, ${width}, 1px)` : width;
+}
+function applyEnginePrefs(changedPref) {
   const root = document.documentElement;
   const p = mpPrefsAll();
+  // The built-in island is a fixed toolbar. User CSS may also use its scale for document content.
+  const toolbarOnly = changedPref === "island" && mpAppliedPageWidthPct === p.pageWidth / 100 &&
+    root.style.getPropertyValue("--mp-zoom") === (p.zoom / 100).toFixed(4) &&
+    root.dataset.mpStatusbar === (p.statusbar ? "1" : "0") &&
+    !document.getElementById("mp-user-theme") && root.dataset.userTheme !== "on";
+  if (!toolbarOnly) { mathGeometryVersion++; window.mpEngine?.commands.geometryIntent(); }
+  // The first glyph must already follow the viewport if the native window is resized.
+  if (mpAppliedPageWidthPct === null && !root.style.getPropertyValue("--mp-page-width")) {
+    root.style.setProperty("--mp-page-width", viewportPageWidth(p.pageWidth / p.zoom));
+  }
   root.style.setProperty("--mp-island-scale", (p.island / 100).toFixed(3));
   root.style.setProperty("--mp-zoom", (p.zoom / 100).toFixed(4));
   root.dataset.mpStatusbar = p.statusbar ? "1" : "0";
   if (zoomWrap) zoomWrap.style.setProperty("--mp-zoom", (p.zoom / 100).toFixed(4));
-  schedulePageWidth();
-  scheduleTableWidthRefresh();
+  if (!toolbarOnly) { schedulePageWidth(); scheduleTableWidthRefresh(); }
   applyFloatPreference();
 }
 function schedulePageWidth() {
@@ -1097,20 +1113,24 @@ function mpApplyPageWidth() {
   const root = document.documentElement;
   const pct = mpPref("pageWidth") / 100;
   const z = mpPref("zoom") / 100;
-  const vw = Math.max(320, root.clientWidth || window.innerWidth || 1200);
+  const clientWidth = root.clientWidth || window.innerWidth || 1200;
   /* 口径：滑杆说的是**视觉**宽度＝窗口宽 × 百分比。
      `zoom` 的百分比按**未缩放**父盒解析（实测 1400 的盒在 1.5 档出 2100 视觉像素），
      所以文档坐标里的宽度要除以缩放，最终视觉宽度才等于滑杆值。 */
-  const docPx = Math.round((vw * pct) / z);
-  const width = docPx + "px";
-  if (root.style.getPropertyValue("--mp-page-width") !== width) {
+  const docPx = Math.round((Math.max(320, clientWidth) * pct) / z);
+  // The desktop scroll gutter belongs to the editor. A host with a root gutter
+  // instead keeps the measured client width, as do engines without CSS rounding.
+  const width = mpRoundPageWidth && clientWidth === window.innerWidth ? viewportPageWidth(pct / z) : docPx + "px";
+  const changed = root.style.getPropertyValue("--mp-page-width") !== width;
+  if (changed || mpMeasuredPageWidth !== docPx) {
     const anchor = mpAppliedPageWidthPct !== null && mpAppliedPageWidthPct !== pct
       ? captureParagraphAnchor(document.documentElement.dataset.mpReading === '1') : null;
     mathGeometryVersion++;
-    root.style.setProperty("--mp-page-width", width);
+    if (changed) root.style.setProperty("--mp-page-width", width);
     if (anchor) restoreReadingAnchor(anchor);
   }
   mpAppliedPageWidthPct = pct;
+  mpMeasuredPageWidth = docPx;
   scheduleTableWidthRefresh();
 }
 /** 缩放外壳：`#editor` 的父级。工具栏/状态栏挂在 body 上 ⇒ 永远在缩放盒外（这就是"解耦"）。 */
@@ -1529,6 +1549,25 @@ const kpTypesetPlugin = ViewPlugin.fromClass(class {
 // edits to math, line structure or code boundaries use the authoritative scanner.
 const a1MapSpan = (span, map) => ({ ...span, from: map(span.from), to: map(span.to), texFrom: map(span.texFrom),
   ...(span.texMap ? { texMap: span.texMap.map(part => ({ ...part, docFrom: map(part.docFrom) })) } : {}) });
+
+// All edits in this fast path lie inside the rescanned window. Spans are
+// ordered by start. An outer display span can enclose several shorter spans.
+function replaceLocalMathSpans(previous, from, to, local, delta) {
+  const next = [];
+  let i = 0;
+  for (; i < previous.length && previous[i].from <= to; i++) {
+    const span = previous[i];
+    if (span.to < from) next.push(span);
+    else if (span.from < from || span.to > to) return null;
+  }
+  for (const span of local) next.push(span);
+  const shift = pos => pos + delta;
+  for (; i < previous.length; i++) {
+    next.push(delta === 0 ? previous[i] : a1MapSpan(previous[i], shift));
+  }
+  return next;
+}
+
 const mathSpansField = StateField.define({
   create(state) {
     return { spans: scanMathSpans(state.doc, state.field(markdownContext).blocks,state.field(markdownContext)), version: 0, _incr: { fullRescan: 1 } };
@@ -1546,6 +1585,7 @@ const mathSpansField = StateField.define({
         singleBoundaryChanged = true;
     });
     const map = p => tr.changes.mapPos(p, 1);
+    let crossesWindow = false;
     if (!context.rebuilt && !singleBoundaryChanged && plan && plan.after.from > (frontMatterOf(tr.state.doc)?.to ?? -1) && !blockAt(context.blocks, plan.after.from)) {
       const owners = rangesTouching(value.spans, plan.before.from, plan.before.to);
       const noSyntax = plan.changes.every(c => !/[$`\r\n]/.test(c.removed + c.added));
@@ -1560,12 +1600,31 @@ const mathSpansField = StateField.define({
         const local = scanMathSpans(Text.of(tr.state.doc.sliceString(newFrom, newTo).split('\n')), [])
           .map(s => a1MapSpan(s, p => p + newFrom));
         if (!spanning.length || local.some(s => s.from === map(spanning[0].from) && s.to === map(spanning[0].to))) {
-          const spans = value.spans.filter(s => s.to < from || s.from > to).map(s => a1MapSpan(s, map)).concat(local).sort((a,b) => a.from-b.from);
-          return { spans, version: value.version + 1, _incr: { fullRescan: 0, localLines: tr.state.doc.lineAt(newTo).number - tr.state.doc.lineAt(newFrom).number + 1 } };
+          const spans = replaceLocalMathSpans(value.spans, from, to, local, tr.newDoc.length - tr.startState.doc.length);
+          if (spans) return { spans, version: value.version + 1, _incr: { fullRescan: 0, localLines: tr.state.doc.lineAt(newTo).number - tr.state.doc.lineAt(newFrom).number + 1 } };
+          crossesWindow = true;
+        }
+      }
+      // The surrounding list or quote may begin outside a local slice. Scan in
+      // the original document and preserve its structural owners and offsets.
+      if (noSyntax && structuralContextAt(context, plan.after.from)?.path.length) {
+        // Starts are ordered; nested inline spans can have non-monotonic ends.
+        for (const owner of value.spans) {
+          if (owner.from >= plan.before.from) break;
+          if (!owner.display || owner.to <= plan.before.to) continue;
+          const start = map(owner.from), end = map(owner.to);
+          const first = tr.newDoc.lineAt(start), last = tr.newDoc.lineAt(end);
+          const isFence = line => line.text.slice(structuralContextAt(context, line.from).lead).trim() === '$$';
+          if (first.from !== start || last.to !== end || !isFence(first) || !isFence(last)) continue;
+          const local = scanMathSpans(tr.newDoc, context.blocks, context, { first: first.number, last: last.number });
+          if (!local.some(s => s.display && s.from === start && s.to === end)) break;
+          const spans = replaceLocalMathSpans(value.spans, owner.from, owner.to, local, tr.newDoc.length - tr.startState.doc.length);
+          if (spans) return { spans, version: value.version + 1, _incr: { fullRescan: 0, localLines: last.number - first.number + 1 } };
+          break;
         }
       }
     }
-    let rescan = context.rebuilt || singleBoundaryChanged;
+    let rescan = crossesWindow || context.rebuilt || singleBoundaryChanged;
     tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
       if (rescan) return;
       if (/[$\n\r]/.test(tr.startState.doc.sliceString(fromA, toA)) || /[$\n\r]/.test(inserted.toString()) ||
@@ -1577,9 +1636,9 @@ const mathSpansField = StateField.define({
   },
 });
 
-function scanMathSpans(doc, blocks = scanFencedBlocks(doc), structure = scanStructuralContext(doc)) {
+function scanMathSpans(doc, blocks = scanFencedBlocks(doc), structure = scanStructuralContext(doc), window) {
   let hasDollar = false;
-  for (const t of doc.iterLines()) {
+  for (const t of doc.iterLines(window?.first, window && window.last + 1)) {
     if (t.includes("$")) { hasDollar = true; break; }
   }
   if (!hasDollar) return [];
@@ -1598,7 +1657,8 @@ function scanMathSpans(doc, blocks = scanFencedBlocks(doc), structure = scanStru
         texFrom: line.from + atom.from + atom.width + lead });
     }
   }
-  for (let i = (frontMatterOf(doc)?.endLine ?? 0) + 1; i <= doc.lines; i++) {
+  const firstLine = window?.first ?? (frontMatterOf(doc)?.endLine ?? 0) + 1, lastLine = window?.last ?? doc.lines;
+  for (let i = firstLine; i <= lastLine; i++) {
     const line = doc.line(i);
     const t = line.text;
     if (blockAt(blocks, line.from)) {
@@ -1672,9 +1732,8 @@ function scanMathSpans(doc, blocks = scanFencedBlocks(doc), structure = scanStru
   for (const fences of fenceGroups) for (let i = 0; i + 1 < fences.length; i += 2) {
     const a = fences[i], b = fences[i + 1];
     if (b.n - a.n < 1) continue;
-    const raw0 = doc.sliceString(doc.line(a.n).to + 1, doc.line(b.n).from);
     /* 引用区里的块：逐行剥掉 `> ` 前缀再拼 tex（前缀长度按每行自己算，兼容 `> > ` 与 `>\t`）。 */
-    const quoted = !!(a.qOff || b.qOff) || tableLead(raw0).off > 0;
+    const quoted = !!(a.qOff || b.qOff) || tableLead(doc.sliceString(doc.line(a.n).to + 1, doc.line(b.n).from)).off > 0;
     const parts = [];
     for (let n = a.n + 1; n < b.n; n++) {
       const line = doc.line(n);
@@ -1683,9 +1742,15 @@ function scanMathSpans(doc, blocks = scanFencedBlocks(doc), structure = scanStru
     }
     spans.push({ from: a.from, to: b.to, ...mappedMathSource(parts, a.to + 1), display: true });
   }
-  const singles = scanSingleDollarMath(doc, [...blocks, ...spans.filter(s => s.display)], structure);
-  // Replace only overlapping provisional inline atoms, never later formulas.
+  // A bounded result is usable only if its enclosing display still spans
+  // both fences. That display excludes every line here from the single-dollar pass.
   spans.sort((x, y) => x.from - y.from);
+  // On one physical line the second pass can only add a standalone
+  // single-dollar environment. Ordinary inline atoms are already complete.
+  if (window || (doc.lines === 1 && !doc.line(1).text.includes('$\\begin{'))) return spans;
+  const singles = scanSingleDollarMath(doc, [...blocks, ...spans.filter(s => s.display)], structure);
+  if (!singles.length) return spans;
+  // Replace only overlapping provisional inline atoms, never later formulas.
   let cursor = 0;
   const kept = spans.filter(span => {
     while (cursor < singles.length && singles[cursor].to <= span.from) cursor++;
@@ -1703,29 +1768,26 @@ function scanMathSpans(doc, blocks = scanFencedBlocks(doc), structure = scanStru
 function buildInlineMath(state, spans = state.field(mathSpansField).spans) {
   const out = [];
   const head = state.selection.main.head;
-  const flags=s=>state.field(regionSessionField).presentation.get(regionAt(state.field(regionIndexField),s.from,'math')?.id);
-  const headIn = s=>!!flags(s)?.editing;
-  const inSel = s=>!!flags(s)?.selected;
   for (const s of spans) {
     if (s.display) continue; // 块级走 blockMathField（StateField 直供）
-    const sel = inSel(s);
-    if (headIn(s)) {
-      const region = regionAt(state.field(regionIndexField), s.from, 'math');
+    const index = state.field(regionIndexField);
+    const region = regionAt(index, s.from, 'math');
+    const flags = state.field(regionSessionField).presentation.get(region?.id);
+    if (flags?.editing) {
       out.push(Decoration.widget({ mpRegion: region?.id,
-        widget: new InlineMathSpace(s.tex, region, state.field(regionIndexField).epoch), side: -1 }).range(s.from));
+        widget: new InlineMathSpace(s.tex, region, index.epoch), side: -1 }).range(s.from));
       if (head >= s.from && head <= s.to && s.tex) {
         // 【用户裁定·Typora 行为】编辑预览＝浮动层（absolute 浮于源码上方），
         // 不占排版流——点开公式时正文/后续段落零移动；只有源码展开本身改变
         // 行内容时才重排（Typora 同）。原 block widget 方案会把预览插进排版流，
         // 每次点开都推挤后续内容。
-        const line = state.doc.lineAt(s.to);
-        out.push(Decoration.widget({ mpRegion: regionAt(state.field(regionIndexField),s.from,'math')?.id, widget: new InlineFloatWidget(s.tex, false, s.from, s.to, s.texFrom,
-          regionAt(state.field(regionIndexField), s.from, 'math')), side: 1 }).range(s.to));
+        out.push(Decoration.widget({ mpRegion: region?.id,
+          widget: new InlineFloatWidget(s.tex, false, s.from, s.to, s.texFrom, region), side: 1 }).range(s.to));
       }
       continue;
     }
-    out.push(Decoration.replace({ mpRegion: regionAt(state.field(regionIndexField),s.from,'math')?.id, widget: mathWidget(s.tex, false, false, sel,
-      regionAt(state.field(regionIndexField), s.from, 'math')) }).range(s.from, s.to));
+    out.push(Decoration.replace({ mpRegion: region?.id,
+      widget: mathWidget(s.tex, false, false, !!flags?.selected, region) }).range(s.from, s.to));
   }
   return Decoration.set(out, true);
 }
@@ -1735,6 +1797,9 @@ const mathProjectionStats = { full: 0, patched: 0, touched: 0 };
    （收尾时 head 已越过公式右边界，不再落入候选集）。由 compositionend 收尾
    派发一次无文档变更、不进历史的刷新。 */
 const refreshMathAt = StateEffect.define();
+// Only an exact, immutable projection can certify where all the old widgets
+// for one formula live. In particular an IME widget may outlive its source edge.
+const inlineProjectionBounds = new WeakMap();
 function updateMathProjection(value, tr, display) {
   const before = tr.startState.field(regionIndexField), after = tr.state.field(regionIndexField);
   const forcedIds = new Set();
@@ -1795,7 +1860,25 @@ function updateMathProjection(value, tr, display) {
   const additions = display ? buildBlockMath(tr.state,spans) : buildInlineMath(tr.state,spans);
   const add = []; additions.between(0,tr.state.doc.length,(from,to,deco)=>add.push(deco.range(from,to)));
   mathProjectionStats.patched++; mathProjectionStats.touched += ids.size;
-  return mapped.update({ filter: (from,to,deco)=>!ids.has(deco.spec.mpRegion), add, sort: true });
+  const spec = { filter: (from,to,deco)=>!ids.has(deco.spec.mpRegion), add, sort: true };
+  const onlyId = !display && ids.size === 1 ? ids.values().next().value : null;
+  if (onlyId) {
+    const last = inlineProjectionBounds.get(value);
+    if (last?.id === onlyId) {
+      spec.filterFrom = tr.changes.mapPos(last.from, -1);
+      spec.filterTo = tr.changes.mapPos(last.to, 1);
+    }
+  }
+  const result = mapped.update(spec);
+  if (onlyId && add.length && add.every(range => range.value.spec.mpRegion === onlyId)) {
+    let from = add[0].from, to = add[0].to;
+    for (const range of add) {
+      from = Math.min(from, range.from);
+      to = Math.max(to, range.to);
+    }
+    inlineProjectionBounds.set(result, { id: onlyId, from, to });
+  }
+  return result;
 }
 const mathDecorations = StateField.define({
   create(state) { mathProjectionStats.full++; return buildInlineMath(state); },
@@ -1837,6 +1920,9 @@ function mathFencePointerPosition(state, pos) {
   if (pos >= ranges[1][0] && pos <= ranges[1][1]) return ranges[1][0];
   return pos;
 }
+// Keep the origin of a held pointer's selection when fence normalization
+// returns a new selection object. Other input keeps its normal ownership.
+const mathFencePointerWrites = new WeakMap();
 const mathFencePointerSelection = EditorState.transactionFilter.of(tr => {
   if (tr.docChanged || !tr.selection) return tr;
   // Native vertical hit-testing can choose a hidden fence-break alias. Resolve
@@ -1844,7 +1930,8 @@ const mathFencePointerSelection = EditorState.transactionFilter.of(tr => {
   // The native annotation extender runs later, so use this view's live key intent.
   const nativeVertical = view?.__mpVerticalInput && view.state === tr.startState &&
     tr.annotation(Transaction.userEvent) === 'select';
-  if (!tr.isUserEvent('select.pointer') && !nativeVertical) return tr;
+  const pointer = tr.isUserEvent('select.pointer');
+  if (!pointer && !nativeVertical) return tr;
   const state = tr.startState, selection = tr.newSelection;
   let changed = false;
   const ranges = selection.ranges.map(range => {
@@ -1855,22 +1942,23 @@ const mathFencePointerSelection = EditorState.transactionFilter.of(tr => {
     changed = true;
     return EditorSelection.range(anchor, head, range.goalColumn, range.bidiLevel, range.assoc);
   });
-  return changed ? [tr, { selection: EditorSelection.create(ranges, selection.mainIndex), annotations: Transaction.addToHistory.of(false) }] : tr;
+  if (!changed) return tr;
+  const normalized = EditorSelection.create(ranges, selection.mainIndex);
+  if (pointer) mathFencePointerWrites.set(selection, normalized);
+  return [tr, { selection: normalized, annotations: Transaction.addToHistory.of(false) }];
 });
 function buildBlockMath(state, spans) {
   const out = [];
   const head = state.selection.main.head;
-  const flags=s=>state.field(regionSessionField).presentation.get(regionAt(state.field(regionIndexField),s.from,'math')?.id);
-  const headIn = s=>!!flags(s)?.editing;
-  const inSel = s=>!!flags(s)?.selected;
   for (const s of spans) {
     if (!s.display) continue;
-    if (headIn(s)) {
+    const region = regionAt(state.field(regionIndexField), s.from, 'math');
+    const flags = state.field(regionSessionField).presentation.get(region?.id);
+    if (flags?.editing) {
       // Only the visual fence breaks fold. Source bytes, source positions and
       // history stay in the same document; unsupported containers stay literal.
-      const region = regionAt(state.field(regionIndexField), s.from, 'math')?.id;
       for (const [from, to] of blockFenceLayout(state, s) || []) {
-        if (to > from) out.push(Decoration.replace({ mpRegion: region, inclusiveStart: false, inclusiveEnd: false }).range(from, to));
+        if (to > from) out.push(Decoration.replace({ mpRegion: region?.id, inclusiveStart: false, inclusiveEnd: false }).range(from, to));
       }
       // 【Typora 块公式编辑语义】光标在块内＝编辑中：源码可见（不加 replace）＋
       // 浮动预览（Typora：浮于真文本之上不占排版流——旧块级 widget 在流内，
@@ -1881,14 +1969,15 @@ function buildBlockMath(state, spans) {
       // 行装饰纯视觉：不改文档、不进高度图、不改键位。
       const firstLine = state.doc.lineAt(s.from).number;
       const lastLine = state.doc.lineAt(s.to).number;
-      for (let n = firstLine; n <= lastLine; n++) out.push(Decoration.line({ class: "mp-math-src", mpRegion: regionAt(state.field(regionIndexField),s.from,'math')?.id }).range(state.doc.line(n).from));
+      for (let n = firstLine; n <= lastLine; n++) out.push(Decoration.line({ class: "mp-math-src", mpRegion: region?.id }).range(state.doc.line(n).from));
       if (head >= s.from && head <= s.to && s.tex) {
-        out.push(Decoration.widget({ mpRegion: regionAt(state.field(regionIndexField),s.from,'math')?.id, widget: new InlineFloatWidget(s.tex, true, s.from, s.to, s.texFrom,
-          regionAt(state.field(regionIndexField), s.from, 'math')), side: 1 }).range(s.to));
-      }      continue;
+        out.push(Decoration.widget({ mpRegion: region?.id,
+          widget: new InlineFloatWidget(s.tex, true, s.from, s.to, s.texFrom, region), side: 1 }).range(s.to));
+      }
+      continue;
     }
-    out.push(Decoration.replace({ mpRegion: regionAt(state.field(regionIndexField),s.from,'math')?.id, widget: mathWidget(s.tex, true, false, inSel(s),
-      regionAt(state.field(regionIndexField), s.from, 'math')), block: true }).range(s.from, s.to));
+    out.push(Decoration.replace({ mpRegion: region?.id,
+      widget: mathWidget(s.tex, true, false, !!flags?.selected, region), block: true }).range(s.from, s.to));
   }
   return Decoration.set(out, true);
 }
@@ -2221,8 +2310,18 @@ function scanLineStyles(doc, blocks = scanFencedBlocks(doc), structure = null) {
   }
   return { headings, styled, hrs, fenceLines, codeLines };
 }
+const mappedLineStyleEdits = new WeakSet();
 function mapLineStyles(value, tr) {
-  const map = p => tr.changes.mapPos(p, 1), line = l => tr.state.doc.lineAt(map(l.from));
+  const plan = tr.state.field(editPlan), delta = tr.newDoc.length - tr.startState.doc.length;
+  const map = p => tr.changes.mapPos(p, 1);
+  // All changes are on one physical line. Its neighbours keep their exact text
+  // and line number. Going back to the document tree to read each is redundant.
+  function line(old) {
+    if (old.number === plan.before.number) return plan.after;
+    if (old.number < plan.before.number || !delta) return old;
+    return new Line(old.from + delta, old.to + delta, old.number, old.text);
+  }
+  mappedLineStyleEdits.add(tr);
   return {
     headings: value.headings.map(h => ({ ...h, from: map(h.from), to: map(h.to) })),
     styled: value.styled.map(s => ({ ...s, line: line(s.line) })),
@@ -2571,38 +2670,90 @@ const cellPositionMeasureKey = {};
  *  布局读写纪律：第一轮只读几何并记下结论，第二轮只写变量；纯文字格一次布局都不读。
  *  缩放：getBoundingClientRect 是视口像素（含 CSS zoom），style 里的 px 是布局像素，
  *  用 mpZoomOf 换算后再比较，绝不把两种坐标直接相减。 */
-function applyCellPadX(table) {
-  const row = table && table.rows && table.rows[0];
-  const cells = row ? row.cells : null;
-  if (!cells || !cells.length) return;
-  const zoom = safeZoom(table);
-
-  /* 【按单元格宽度分档，只读一次宽度】
-     不再逐字形量 rect / 聚类视觉行 —— 那是一个公式里每个原子一次布局读取，
-     长表格上开销明显，而这个决策其实只需要"这一列有多宽"。
-
-     为什么窄格用 3px：实测 800px@150% 下「讲一/二」列宽 95.8px，
-     16px 内边距吃掉 32px 后公式可用宽度只剩 63.8px，f_t(u,x,z) 被迫折成 4 行；
-     收到 3px（共 6px）后公式可用 89.8px，同一条公式只占 2 行、且左右仍有留白。
-     3px 是"既够宽、又不贴列线"的最小值：0px 在视觉上没有呼吸感。
-
-     宽格保持常规 16px，观感与之前完全一致。 */
-  const NARROW_MAX = 140;   /* 空出内容后仍偏窄的列：收到 3px */
-  for (const cell of cells) {
-    if (!cell.querySelector || !cell.querySelector('.mp-cm6-math')) continue;
-    const width = cell.getBoundingClientRect().width / zoom;
-    if (!(width > 0)) continue;
-    const pad = width < NARROW_MAX ? 3 : 16;
-    const value = pad + 'px';
-    if (cell.style.getPropertyValue('--mp-cell-pad-x') !== value) {
-      cell.style.setProperty('--mp-cell-pad-x', value);
-    }
+// Remember the measured narrow columns of this immutable table. New static rows can
+// use their normal padding on the first layout. The live cell measurement below
+// remains authoritative for every row, including after resize or a stylesheet change.
+const measuredTablePads = new WeakMap();
+function tablePadEvidence(inputView, data, vector, avail, learn) {
+  if (!data || !vector || (learn && !(avail > 0))) return null;
+  const owner = inputView.contentDOM.ownerDocument, layout = inputView.viewState;
+  if (!layout || layout.printing || !(layout.contentDOMWidth > 0) || !(layout.editorWidth > 0) ||
+      owner.getElementById("mp-user-theme") || owner.documentElement.dataset.userTheme === "on") return null;
+  let byTable = measuredTablePads.get(inputView);
+  if (!byTable && !learn) return null;
+  if (!byTable) { byTable = new WeakMap(); measuredTablePads.set(inputView, byTable); }
+  let observation = byTable.get(data);
+  const doc = inputView.state.doc, ratio = owner.defaultView?.devicePixelRatio;
+  if (!observation || observation.doc !== doc || observation.generation !== mathGeometryVersion ||
+      observation.editorWidth !== layout.editorWidth || observation.contentWidth !== layout.contentDOMWidth ||
+      observation.scale !== layout.scaleX || observation.ratio !== ratio ||
+      (avail != null && observation.avail !== avail) || observation.vector.length !== vector.length ||
+      !observation.vector.every((value, k) => value === vector[k])) {
+    if (!learn) return null;
+    observation = { doc, generation: mathGeometryVersion, editorWidth: layout.editorWidth,
+      contentWidth: layout.contentDOMWidth, scale: layout.scaleX, ratio, avail, vector: vector.slice(),
+      columns: new Int8Array(vector.length) };
+    byTable.set(data, observation);
   }
+  return observation.columns;
+}
+function rememberTablePadWidth(columns, column, width) {
+  // Never share a boundary sample or contradict actual evidence for the column.
+  // 0 means unseen, 1 consistently well below 140 CSS px, -1 requires live layout.
+  if (column < 0 || column >= columns.length || !(width > 0)) return;
+  if (columns[column] !== -1) columns[column] = width < 138 ? 1 : -1;
+}
+// A CM measurement pass takes the exact old request array and creates a new queue.
+// Share ancestor styles only between adjacent original reads in that one pass.
+// Keep CM in charge of keyed replacement, interleaved requests, writes and errors.
+const tableZoomReadBatches = new WeakMap();
+function adjacentTableZooms(inputView, queue, request) {
+  if (!Array.isArray(queue) || queue === inputView.measureRequests) return null;
+  let batch = tableZoomReadBatches.get(queue);
+  let index = batch?.next ?? 0;
+  if (queue[index] !== request) {
+    index = queue.indexOf(request);
+    if (index < 0) return null;
+    batch = null;
+  }
+  if (!batch) { batch = { next: 0, ancestors: new WeakMap() }; tableZoomReadBatches.set(queue, batch); }
+  batch.next = index + 1;
+  return batch.ancestors;
+}
+function applyCellPadX(inputView, table, hintData, vector, availableWidth) {
+  const queue = inputView.measureRequests;
+  const request = {
+    key: table,
+    read() {
+      const changes = [];
+      if (!inputView.contentDOM.contains(table)) return changes;
+      const hints = tablePadEvidence(inputView, hintData, vector, availableWidth(), true);
+      let zoom;
+      for (const cell of table.rows[0]?.cells || []) {
+        if (!cell.classList.contains('mp-cell-has-math') &&
+            !(cell.classList.contains('mp-cell-editing') && cell.querySelector('.mp-cm6-math'))) continue;
+        zoom ??= safeZoom(table, adjacentTableZooms(inputView, queue, request));
+        const width = cell.getBoundingClientRect().width / zoom;
+        if (!(width > 0)) continue;
+        if (hints) rememberTablePadWidth(hints, cell.cellIndex, width);
+        const value = width < 140 ? '3px' : '16px';
+        const current = cell.style.getPropertyValue('--mp-cell-pad-x') ||
+          getComputedStyle(cell).getPropertyValue('--mp-cell-pad-x').trim();
+        if (current !== value) changes.push({ cell, value });
+      }
+      return changes;
+    },
+    write(changes) {
+      if (!inputView.contentDOM.contains(table)) return;
+      for (const { cell, value } of changes) cell.style.setProperty('--mp-cell-pad-x', value);
+    },
+  };
+  inputView.requestMeasure(request);
 }
 /** 表格所在处的 CSS 缩放；取不到就当 1。复用全仓唯一的 zoom 判定路径。 */
-function safeZoom(el) {
+function safeZoom(el, cache = null) {
   try {
-    const z = mpZoomOf(el);
+    const z = mpZoomOf(el, cache);
     return Number.isFinite(z) && z > 0 ? z : 1;
   } catch { return 1; }
 }
@@ -2818,14 +2969,17 @@ function tableRowGeometry(state, tb, block, isHeader, region) {
   tableRowIndex(tb);
   const ordinal = isHeader ? 'header' : tableRowOrdinals.get(block);
   if (ordinal === undefined) return null;
-  let rows = tableLayoutSignatures.get(tb);
-  if (!rows) { rows = new WeakMap(); tableLayoutSignatures.set(tb, rows); }
-  let signature = rows.get(block);
-  if (!signature) {
-    signature = JSON.stringify([block.cells, tb.widths, tb.weights, tb.aligns, tb.headerBlock.qDepth || 0, block.lead || 0]);
-    rows.set(block, signature);
+  const depth = tb.headerBlock.qDepth || 0, lead = block.lead || 0;
+  // Mapped rows get new source positions, but keep the immutable payload
+  // arrays produced by scanTables. A table rescan supplies fresh arrays.
+  let layout = tableLayoutSignatures.get(block.cells);
+  if (!layout || layout.widths !== tb.widths || layout.weights !== tb.weights ||
+      layout.aligns !== tb.aligns || layout.depth !== depth || layout.lead !== lead) {
+    const signature = JSON.stringify([block.cells, tb.widths, tb.weights, tb.aligns, depth, lead]);
+    layout = { widths: tb.widths, weights: tb.weights, aligns: tb.aligns, depth, lead, signature };
+    tableLayoutSignatures.set(block.cells, layout);
   }
-  return { key: [state.field(regionIndexField).epoch, region.id, region.contextVersion, ordinal, tb.rows.length, tb.widths.length].join(':'), signature };
+  return { key: [state.field(regionIndexField).epoch, region.id, region.contextVersion, ordinal, tb.rows.length, tb.widths.length].join(':'), signature: layout.signature };
 }
 function cachedTableGeometry(inputView, geometry) {
   if (!geometry) return null;
@@ -3030,7 +3184,60 @@ function reusableTableRowParts(dom, inputView, next, previous, owner) {
   }
   return { wrap: dom, table, colgroup, tr };
 }
+const requestedTableFonts = new WeakMap();
+const tableMathFontNeeds = new WeakMap();
+function mathFontsForTable(table) {
+  const known = tableMathFontNeeds.get(table);
+  if (known) return known;
+  const need = new Set();
+  let remaining = 8192;
+  // Inspect small tables on actual wheel intent. For long tables, the header
+  // and first two rows bound the work before the browser takes over scrolling.
+  const rowLimit = table.cols * (table.rows.length + 1) <= 128 ? Math.min(20, table.rows.length) : Math.min(2, table.rows.length);
+  for (let i = -1; i < rowLimit && remaining > 0; i++) {
+    const cells = i < 0 ? table.headerBlock.cells : table.rows[i].cells;
+    for (let j = 0; j < Math.min(12, cells.length); j++) {
+      const cell = cells[j];
+      remaining -= cell.length;
+      if (remaining < 0) break;
+      if (!cell.includes('$')) continue;
+      renderInline(mappedCellSource(cell).text, {math(tex) {
+        need.add('16px KaTeX_Main');
+        if (/[a-zA-Z]/.test(tex)) need.add('italic 16px KaTeX_Math');
+        if (/\\(?:mathbb|leqslant|geqslant)\b/.test(tex)) need.add('16px KaTeX_AMS');
+        if (/\\mathcal\b/.test(tex)) need.add('16px KaTeX_Caligraphic');
+        return '';
+      }});
+    }
+  }
+  tableMathFontNeeds.set(table, need);
+  return need;
+}
+function prepareTableMathFonts(inputView, table) {
+  const fonts = inputView.dom.ownerDocument.fonts;
+  if (!fonts || !table) return;
+  let requested = requestedTableFonts.get(fonts);
+  if (!requested) requestedTableFonts.set(fonts, requested = new Set());
+  for (const font of mathFontsForTable(table)) {
+    if (requested.has(font)) continue;
+    requested.add(font);
+    fonts.load(font, 'A').catch(() => requested.delete(font));
+  }
+}
 class TableRowWidget extends WidgetType {
+  estimateUnseenRow(lineHeight) {
+    // Unknown block widgets normally reserve a single text line. A rendered row
+    // also has two 8px padding edges and collapsed borders. Reserve these before
+    // the first mount; CodeMirror replaces this estimate with the native height.
+    if (this.qDepth || this.activeCol >= 0 || !this.geometry || !this.region?.data ||
+        document.getElementById("mp-user-theme") || document.documentElement.dataset.userTheme === "on")
+      return lineHeight;
+    const scale = view?.viewState?.scaleY || Number(document.documentElement.style.getPropertyValue('--mp-zoom')) || 1;
+    return lineHeight + 17 * scale;
+  }
+  prepareScrollFonts(inputView) {
+    prepareTableMathFonts(inputView, this.region?.data);
+  }
   constructor(cells, widths, isHeader, ranges, rowFrom, activeCol, qDepth = 0, qLead = 0, weights = null, selKey = "", aligns = null, region = null, geometry = null, srcSel = false) {
     super(); this.cells = cells; this.widths = widths; this.isHeader = isHeader;
     this.ranges = ranges; this.rowFrom = rowFrom; this.activeCol = activeCol ?? -1;
@@ -3069,14 +3276,15 @@ class TableRowWidget extends WidgetType {
   }
   eq(other) {
     if (other.region?.id !== this.region?.id || other.region?.contextVersion !== this.region?.contextVersion) return false;
-    if (other.rowFrom !== this.rowFrom || other.isHeader !== this.isHeader || other.widths.join(",") !== this.widths.join(",")
+    if (other.rowFrom !== this.rowFrom || other.isHeader !== this.isHeader ||
+      (other.widths !== this.widths && other.widths.join(",") !== this.widths.join(","))
       || other.ranges.length !== this.ranges.length || other.activeCol !== this.activeCol
       || other.qDepth !== this.qDepth || other.qLead !== this.qLead) return false;
     if ((other.selKey || "") !== (this.selKey || "")) return false;
     if (!!other.srcSel !== !!this.srcSel) return false;   // 【β1】选择状态变了必须重建（否则高亮陈旧）
     if ((other.alignKey || "") !== (this.alignKey || "")) return false; // 【β2】列对齐变了必须重建（活动行分支同样适用）
     /* weights 参与 eq：列宽下限是按 weights 现算的，权重变了必须重建（否则改一格文字后列宽不跟着走）。 */
-    if ((other.weights ? other.weights.join(",") : "") !== (this.weights ? this.weights.join(",") : "")) return false;
+    if (other.weights !== this.weights && (other.weights ? other.weights.join(",") : "") !== (this.weights ? this.weights.join(",") : "")) return false;
     if (this.activeCol >= 0) {
       // The active cell is painted by the independent input overlay. All other
       // payloads and every source hit range must still match for DOM reuse.
@@ -3084,8 +3292,8 @@ class TableRowWidget extends WidgetType {
         other.cells.every((cell,k) => k === this.activeCol || cell === this.cells[k]) &&
         other.ranges.every((range,k) => range[0] === this.ranges[k][0] && range[1] === this.ranges[k][1]);
     }
-    return other.cells.join("\u0001") === this.cells.join("\u0001")
-      && other.ranges.map((r) => r.join(",")).join(";") === this.ranges.map((r) => r.join(",")).join(";");
+    return (other.cells === this.cells || (other.cells.length === this.cells.length && other.cells.every((cell, k) => cell === this.cells[k]))) &&
+      (other.ranges === this.ranges || other.ranges.every(([from, to], k) => from === this.ranges[k][0] && to === this.ranges[k][1]));
   }
   updateDOM(dom, inputView, previousWidget) {
     const owner = tableRowDOMOwners.get(dom);
@@ -3149,6 +3357,9 @@ class TableRowWidget extends WidgetType {
     };
     const initialWidths = (fitMetadata && cachedTableWidths(inputView, fitGroupKey, fitMetadata.signature,
       hasFit ? geometry.fittedWidth : null, mathGeometryVersion, fitActive())) || (hasFit ? this.fitWidthsNow(geometry.fittedWidth) : this.widths);
+    const padHintData = fitMetadata && !this.isHeader && this.activeCol < 0 ? region.data : null;
+    const padHints = !reusableWrap && padHintData && !fitActive()
+      ? tablePadEvidence(inputView, padHintData, initialWidths, hasFit ? geometry.fittedWidth : null, false) : null;
     if (!reusableWrap) {
       initialWidths.forEach((w) => { const col = document.createElement("col"); col.style.width = w + "%"; colgroup.appendChild(col); cols.push(col); });
       table.appendChild(colgroup);
@@ -3221,9 +3432,10 @@ class TableRowWidget extends WidgetType {
         layout.inert = true;
         /* 【只解码一次】mapped 文本是 source 与 rendered 的唯一口径。
            带转义的管道 / <br> 若在这里和 renderedCellLayout 里各解一次，会被重复解码。 */
-        const mappedCell = mappedCellSource(cellSource).text;
+        const decoded = mappedCellSource(cellSource);
+        const mappedCell = mappedEditableCell(cellSource, decoded).text;
         const rendered = document.createElement('div'); rendered.className = 'mp-cell-rendered-size';
-        const layout0 = renderedCellLayout(inputView, this.rowFrom, k, mappedCell);
+        const layout0 = renderedCellLayout(inputView, this.rowFrom, k, decoded.text);
         rendered.innerHTML = layout0.html;
         renderedWritten.set(rendered, layout0.html);
         const source = document.createElement('div'); source.className = 'mp-cell-source-size';
@@ -3236,6 +3448,9 @@ class TableRowWidget extends WidgetType {
            两者的换算在激活侧一次完成（见 tablePointerPosition），
            这里不掺任何偏移，避免两处各算一次。 */
         cell.innerHTML = cellHTML(mappedCellSource(this.cells[k] || "").text);
+        if (cell.querySelector(".mp-cm6-math")) cell.classList.add("mp-cell-has-math");
+        if (padHints?.[k] === 1 && cell.classList.contains("mp-cell-has-math"))
+          cell.style.setProperty("--mp-cell-pad-x", "3px");
       }
       if (!reusableWrap && this.selKind === "col" && k === this.selCol) cell.classList.add("mp-sel-col");
       if (!reusableWrap) tr.appendChild(cell);
@@ -3258,7 +3473,7 @@ class TableRowWidget extends WidgetType {
              的气口，窄列退到 8px / 4px，把省下的横向空间让给格内公式（否则窄列里公式的
              右括号/等号会被 overflow:hidden 裁掉）。只改 padding，不改列宽百分比分配 ⇒
              全表列线不动；同一张表的静态层与活动覆盖层读同一个变量 ⇒ 两层一致。 */
-          applyCellPadX(table);
+          applyCellPadX(inputView, table, padHintData && !fitActive() ? padHintData : null, vector, () => fittedWidth);
         },
       });
       lease.cleanup(() => widthPlanMember.dispose());
@@ -3304,7 +3519,11 @@ function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.ele
   if (offset == null) {
     const hit = cell.ownerDocument.caretRangeFromPoint(x, y);
     const node = hit?.startContainer;
-    if (node?.nodeType === 3 && cell.contains(node)) {
+    const br = node?.nodeType === 1 && (node.closest('br[data-mp-break-from]') ||
+      node.childNodes[hit.startOffset]?.closest?.('br[data-mp-break-from]'));
+    if (br && cell.contains(br)) {
+      offset = Number(br.dataset.mpBreakFrom);
+    } else if (node?.nodeType === 3 && cell.contains(node)) {
       const run = node.parentElement.closest('[data-mp-text-from]');
       offset = (run ? Number(run.dataset.mpTextFrom) : 0) + hit.startOffset;
     } else {
@@ -3420,7 +3639,7 @@ function beginCellPointerSelection(event, inputView) {
   const epoch = inputView.state.field(regionIndexField, false)?.epoch;
   if (!owner || !edit || !initial || (!event.shiftKey && initial.anchor !== initial.head) || epoch == null) return;
   const from = owner.from, to = owner.to, rowFrom = owner.rowFrom, col = owner.col;
-  const mapped = mappedCellSource(doc.sliceString(from, to));
+  const mapped = mappedEditableCell(doc.sliceString(from, to));
   const text = mapped.text, anchor = initial.anchor;
   const anchorPart = cellProjectionOpen(text, anchor, false);
   if (cellEditPlainText(edit) !== text) return;
@@ -3932,6 +4151,18 @@ function cellPlainSelection(div, range) {
      其余公式都是 atom。 */
   const text = cellEditPlainText(div);
   const plan = cellSurfacePlan(text, cellEdit?.surface?.open ?? -1, cellRenderableMath);
+  if (text.slice(from, to).includes('\n') && cellEdit && view) {
+    let first = from, last = to;
+    for (const part of plan) {
+      const end = part.from + part.src.length;
+      if (part.kind === 'atom' && part.from < to && end > from) {
+        first = Math.min(first, part.from);
+        last = Math.max(last, end);
+      }
+    }
+    const raw = view.state.sliceDoc(cellEdit.from, cellEdit.to), mapped = mappedEditableCell(raw);
+    return {text: mappedCellSource(raw.slice(cellSourceOffset(mapped, first), cellSourceOffset(mapped, last))).text, from, to};
+  }
   return { text: planSlice(plan, from, to), from, to };
 }
 function cellSelectionTouchesAtom(div, range) {
@@ -3977,7 +4208,7 @@ function cellOverlayCopyAtoms(event) {
   const sel = typeof getSelection === 'function' ? getSelection() : null;
   if (!sel || sel.isCollapsed || !sel.rangeCount || !div.contains(sel.anchorNode)) return;
   const range = sel.getRangeAt(0);
-  if (!cellSelectionTouchesAtom(div, range)) return;    // 纯文字选区：照旧交给浏览器
+  if (!cellSelectionTouchesAtom(div, range) && !range.toString().includes('\n')) return;
   const slice = cellPlainSelection(div, range);
   if (!slice) return;
   const cutting = event.type === 'cut';
@@ -4096,7 +4327,7 @@ function syncCellSelection(edit, mapping = null) {
   if (cellProjecting) return;
   const dom = cellDOMSelection(edit);
   if (!dom) return;
-  const mapped = mapping ?? mappedCellSource(view.state.doc.sliceString(cellEdit.from, cellEdit.to));
+  const mapped = mapping ?? mappedEditableCell(view.state.doc.sliceString(cellEdit.from, cellEdit.to));
   const anchor = cellEdit.from + cellSourceOffset(mapped, dom.anchor);
   const head = cellEdit.from + cellSourceOffset(mapped, dom.head);
   const sel = view.state.selection.main;
@@ -4117,7 +4348,8 @@ function syncCellEdit(edit) {
      上次镜像的文本 ⇒ 不写，改为"源码 → 编辑面"重同步，等映射修复后再键入。 */
   /* 比较必须用"格源码 → DOM 文本"映射后的形态：cellEdit.text 是 DOM 文本（`a|b`），
      而源码里字面管道是转义形态（`a\\|b`）——直接比 raw source 会把所有含管道的格误判成"陈旧"。 */
-  if (cellEdit.text != null && mappedCellSource(source).text !== cellEdit.text) { resyncCellEdit(edit); return; }
+  const previous = mappedEditableCell(source);
+  if (cellEdit.text != null && previous.text !== cellEdit.text) { resyncCellEdit(edit); return; }
   const dom = cellDOMSelection(edit);
   const guarded = newText.endsWith('\\') && view.state.doc.sliceString(cellEdit.to, cellEdit.to + 1) === '|';
   const nextText = guarded ? newText + ' ' : newText;
@@ -4127,13 +4359,16 @@ function syncCellEdit(edit) {
     edit.appendChild(document.createTextNode(' '));
     if (dom) setCellDOMSelection(edit, dom.anchor, dom.head);
   }
-  const change = cellTextChange(source, nextText);
+  const change = cellTextChange(source, nextText, previous, dom?.head);
   if (!change) { syncCellSelection(edit); updateCellSizer(edit); scheduleCellOverlay(true); noteCellMathInput(); return; }
-  const mapped = mappedCellSource(change.source);
+  const mapped = mappedEditableCell(change.source);
+  const sourceOffset = mapped.text === nextText
+    ? at => cellSourceOffset(mapped, at)
+    : at => editedCellSourceOffset(previous, nextText, change, at);
   const from = cellEdit.from;
   const selection = dom ? {
-    anchor: from + cellSourceOffset(mapped, dom.anchor),
-    head: from + cellSourceOffset(mapped, dom.head),
+    anchor: from + sourceOffset(dom.anchor),
+    head: from + sourceOffset(dom.head),
   } : undefined;
   /* 【#60】execCommand('insertText') 在 Chromium 里可能**不触发 beforeinput**（实测只出 input）⇒
      强制来源标记不能只在 beforeinput 里消费，这里同步读一次并立刻清掉。 */
@@ -4153,8 +4388,9 @@ function syncCellEdit(edit) {
     if (cellEdit) resyncCellEdit(edit);
     return;
   }
-  cellEdit.text = nextText;
+  cellEdit.text = mapped.text;
   cellEdit.to = from + change.source.length;
+  if (nextText !== mapped.text) { resyncCellEdit(edit); return; }
   if (embeddedImages(view.state, regionIndexField).some(region => region.from >= from && region.to <= cellEdit.to)) {
     const owner = cellEdit, sel = view.state.selection.main;
     activateCellOverlay(owner.rowFrom, owner.col, owner.cols, from, owner.to, undefined, false,
@@ -4241,7 +4477,7 @@ function resolveCellAfterPlan(snap, planned) {
   if (survivors === 0) return { ok: false };
 
   /* ④ 保护语义：新内容引入受保护内嵌图片 ⇒ 交回既有图片路径（只在确有变更时查）。 */
-  const mapped = mappedCellSource(now.doc.sliceString(from, to));
+  const mapped = mappedEditableCell(now.doc.sliceString(from, to));
   if (mapped.text !== cell.text &&
       embeddedImages(now, regionIndexField).some(r => r.from >= from && r.to <= to)) return { ok: false };
 
@@ -4281,7 +4517,7 @@ function syncCellAfterCommit(plan) {
   Object.assign(cellEdit, { from: plan.from, to: plan.to, text: plan.text, padding: alignedCellPadding(plan.text, cellEdit.padding), rowFrom: plan.rowFrom, cols: plan.cols });
   /* 外部同格文本确实变了：把该格隐藏 rendered-size 与缓存同步到新来源（仅本格）。
      plan.text 已是 mappedCellSource 的解码结果 ⇒ 直接传，不再二次解码。 */
-  refreshActiveCellRendered(plan.rowFrom, plan.col, plan.text);
+  refreshActiveCellRendered(plan.rowFrom, plan.col, mappedCellSource(view.state.sliceDoc(plan.from, plan.to)).text);
   clearCellMathPreview();
   if (cellMathFrame) { cancelAnimationFrame(cellMathFrame); cellMathFrame = 0; }
   resetCellProjectionState();
@@ -4335,7 +4571,7 @@ function resyncCellEdit(edit) {
       { anchor: sel.anchor, head: sel.head });
     return;
   }
-  const mapped = mappedCellSource(view.state.doc.sliceString(from, to));
+  const mapped = mappedEditableCell(view.state.doc.sliceString(from, to));
   Object.assign(cellEdit, { from, to, text: mapped.text, padding: alignedCellPadding(mapped.text,
     cellEdit.rowFrom === active.rowFrom && cellEdit.col === active.col && cellEdit.epoch === view.state.field(regionIndexField).epoch ? cellEdit.padding : null), rowFrom: active.rowFrom, col: active.col, cols: ranges.length });
   /* 撤销/重做后按新光标重新投影：光标所在那条公式摊成源码，其余保持排版。 */
@@ -4432,7 +4668,7 @@ function ensureCellOverlay() {
           selection.main.from < cellEdit.from || selection.main.to > cellEdit.to) return;
       const line = view.state.doc.lineAt(cellEdit.from), range = cellRangesOf(line)[cellEdit.col];
       if (line.from !== cellEdit.rowFrom || !range || range[0] !== cellEdit.from || range[1] !== cellEdit.to ||
-          mappedCellSource(view.state.doc.sliceString(cellEdit.from,cellEdit.to)).text !== cellEditPlainText(edit)) return;
+          mappedEditableCell(view.state.doc.sliceString(cellEdit.from,cellEdit.to)).text !== cellEditPlainText(edit)) return;
       syncCellSelection(edit);
     });
     /* 【活动格混排投影·真实点击/方向键】原生在同一个 contenteditable 内点一下，只会改 DOM 选区，
@@ -4628,7 +4864,7 @@ function ensureCellOverlay() {
         /* DOM 与 CM 两份选区必须**同时**收窄：只改 CM 的话，commands.run 的 flushOwner →
            syncCellEdit → syncCellSelection 会按 DOM 把整格选区写回来（实测得到 ** a2 **a2 ——
            包裹文本插在前面、原文本没被替换，正是 #22 第二版失败的那个形态）。 */
-        const mapped = mappedCellSource(view.state.doc.sliceString(cellEdit.from, cellEdit.to));
+        const mapped = mappedEditableCell(view.state.doc.sliceString(cellEdit.from, cellEdit.to));
         const sel = view.state.selection.main;
         const text = view.state.sliceDoc(sel.from, sel.to);
         const from = sel.from + (text.length - text.trimStart().length);
@@ -5008,7 +5244,7 @@ function activateCellOverlay(rowFrom, col, cols, from, to, caretOffset, selectAl
      先清掉文本元素引用缓存，避免量到上一次的（可能已脱离文档的）节点。 */
   cellOverlayTextEl = null;
   const div = box.querySelector(".mp-cell-overlay-text");
-  const mapped = mappedCellSource(view ? view.state.doc.sliceString(from, to) : "");
+  const mapped = mappedEditableCell(view ? view.state.doc.sliceString(from, to) : "");
   /* 【混排格】播种＝"文字照源码 + 未打开的公式照排版"，**不是**整格 textContent：
      旧实现把 `前文 $a_1$ 中间 $b^2$ 尾文` 全写成字面 ⇒ 用户看到"整格公式全露出"。
      打开哪一条由落点决定：指针落点（下面按坐标解析）先进公式就打开那一条，
@@ -5071,7 +5307,7 @@ function activateCellOverlay(rowFrom, col, cols, from, to, caretOffset, selectAl
     } else {
       /* 【editing-3616】默认落点＝**可见内容末尾**，不是格源码段的原始末尾：尾部填充空白不可见，
          落在它后面再退格会吃空白。坐标与播种文本 mapped.text 同一映射口径。 */
-      const at = cellContentSpan(mapped.text).end;
+      const at = mapped.text.length - edit.padding.right.length;
       setCellDOMSelection(div, at, at);
     }
     syncCellSelection(div);
@@ -5115,7 +5351,7 @@ function activateSourceCellSelection(inputView) {
   const ranges = cellRangesOf(line);
   const col = ranges.findIndex(range => sel.from >= range[0] && sel.to <= range[1]);
   if (col < 0) return false;
-  const [from, to] = ranges[col], mapped = mappedCellSource(state.doc.sliceString(from, to));
+  const [from, to] = ranges[col], mapped = mappedEditableCell(state.doc.sliceString(from, to));
   // Preserve native source ranges that cannot be represented in the cell DOM.
   if ([sel.anchor, sel.head].some(pos => cellSourceOffset(mapped, cellTextOffset(mapped, pos - from)) !== pos - from)) return false;
   inputView.dispatch({ effects: [setActiveCell.of({ rowFrom: line.from, col }), setTableSel.of(null)],
@@ -5385,6 +5621,22 @@ function isFullTableRowSelection(st) {
   return tableTablesOf(st).some((t) => line.from >= t.from && line.to <= t.to);
 }
 
+const tableRowSourceRanges = new WeakMap();
+function tableBlockCellRanges(state, block) {
+  // Each parser row owns its cells array, including the whitespace and escapes
+  // in its original source. mapTables retains it only for untouched rows.
+  const cacheable = !state.field(tableImeTailField, false);
+  const known = cacheable && tableRowSourceRanges.get(block.cells);
+  if (known) {
+    const delta = block.from - known.from;
+    return delta ? known.ranges.map(([a, b]) => [a + delta, b + delta]) : known.ranges;
+  }
+  const line = state.doc.lineAt(block.from);
+  const ranges = cellRangesOf(line.to > block.to
+    ? { from: line.from, text: line.text.slice(0, block.to - line.from) } : line);
+  if (cacheable) tableRowSourceRanges.set(block.cells, { from: block.from, ranges });
+  return ranges;
+}
 function tableRowWidgetFor(state,tb,block,isHeader,region) {
   const active = state.field(activeCellField);
   const freeze = state.field(tablePointerFreezeField, false);
@@ -5393,9 +5645,7 @@ function tableRowWidgetFor(state,tb,block,isHeader,region) {
   /* 【β1】行/列/整表的高亮只能靠 widget DOM 的 class（源码行被 block widget 整行替换，
      原生选区在屏幕上不可见）⇒ 把选择状态编成一个短 key 传给 widget，由它在 toDOM 里落 class。 */
   const selKey = sel ? sel.kind + ":" + sel.rowFrom + ":" + sel.col : "";
-  const rowLine = state.doc.lineAt(block.from);
-  const ranges = cellRangesOf(rowLine.to > block.to
-    ? { from: rowLine.from, text: rowLine.text.slice(0, block.to - rowLine.from) } : rowLine);
+  const ranges = tableBlockCellRanges(state, block);
   if (!ranges.length) return null;
   const activeCol = active && active.rowFrom === block.from ? active.col : -1;
   return new TableRowWidget(isHeader ? tb.headerBlock.cells : block.cells, tb.widths, isHeader, ranges, block.from, activeCol,
@@ -5650,7 +5900,7 @@ const cellBackgroundClick = ViewPlugin.fromClass(class {
       if (!active || active.rowFrom !== edit.rowFrom || active.col !== edit.col ||
           edit.epoch !== owner.state.field(regionIndexField).epoch || selection.ranges.length !== 1 ||
           selection.main.from < edit.from || selection.main.to > edit.to ||
-          mappedCellSource(owner.state.doc.sliceString(edit.from, edit.to)).text !== cellEditPlainText(div, edit)) return;
+          mappedEditableCell(owner.state.doc.sliceString(edit.from, edit.to)).text !== cellEditPlainText(div, edit)) return;
       const cell = activeCellDOM(), row = cell?.closest('table.mp-row');
       if (!row || !owner.contentDOM.contains(row)) return;
       const sr = sc.getBoundingClientRect(), z = sr.height / sc.offsetHeight;
@@ -5870,7 +6120,7 @@ const readingHeadingDecorations = EditorView.decorations.compute([EditorState.re
   for (const mark of headings) out.push(Decoration.replace({}).range(mark.from, mark.to));
   return Decoration.set(out, true);
 });
-const headingDecorations = EditorView.decorations.compute(["selection", EditorState.readOnly, lineStylesField, markdownContext], (state) => {
+function buildHeadingDecorations(state) {
   const out = [];
   const { headings, hrs } = state.field(lineStylesField);
   const notIn = (line) => !state.selection.ranges.some((r) => r.from <= line.to && r.to >= line.from);
@@ -5904,15 +6154,44 @@ const headingDecorations = EditorView.decorations.compute(["selection", EditorSt
     out.push(Decoration.line({ class: "mp-fence" }).range(from));
   }
   return Decoration.set(out, true);
+}
+const headingDecorations = StateField.define({
+  create: buildHeadingDecorations,
+  update(value, tr) {
+    const before = tr.startState, after = tr.state;
+    const styles = after.field(lineStylesField);
+    if (!tr.docChanged && !tr.selection && before.readOnly === after.readOnly &&
+        before.field(lineStylesField) === styles && before.field(markdownContext) === after.field(markdownContext)) return value;
+    if (before.readOnly === after.readOnly && mappedLineStyleEdits.has(tr) &&
+        before.selection.ranges.length === 1 && after.selection.ranges.length === 1) {
+      const plan = after.field(editPlan), a = before.selection.main, b = after.selection.main;
+      // Staying on this physical line preserves which heading, rule or fence
+      // is revealed. Interior edits cannot touch decorations on adjacent rows.
+      if (a.empty && b.empty && a.head >= plan.before.from && a.head <= plan.before.to &&
+          b.head >= plan.after.from && b.head <= plan.after.to &&
+          plan.changes.every(c => c.fromA > plan.before.from && c.toA < plan.before.to)) return value.map(tr.changes);
+    }
+    return buildHeadingDecorations(after);
+  },
+  provide: field => EditorView.decorations.from(field),
 });
-const lineClassDecorations = EditorView.decorations.compute([lineStylesField], (state) => {
-  const out = [], styles = state.field(lineStylesField);
+function buildLineClasses(styles) {
+  const out = [];
   const numbers = new Map(styles.codeLines.map(c => [c.line.from, String(c.n)]));
   for (const s of styles.styled) {
     const n = numbers.get(s.line.from);
     out.push(Decoration.line({ class: s.cls, ...(n ? { attributes: { 'data-mp-n': n } } : {}) }).range(s.line.from));
   }
   return Decoration.set(out);
+}
+const lineClassDecorations = StateField.define({
+  create: state => buildLineClasses(state.field(lineStylesField)),
+  update(value, tr) {
+    const styles = tr.state.field(lineStylesField);
+    if (styles === tr.startState.field(lineStylesField)) return value;
+    return mappedLineStyleEdits.has(tr) ? value.map(tr.changes) : buildLineClasses(styles);
+  },
+  provide: field => EditorView.decorations.from(field),
 });
 
 /* ══ 行内标记投影（**、`、~~、[ ]( )——阅读态隐藏，光标入段显源码）══
@@ -6507,7 +6786,8 @@ function scanInlineMarks(doc, mathSpans, blocks = scanFencedBlocks(doc), annotat
        否则 `inFence) continue` 会把引用区代码块行整个跳过 ⇒ 那些行的 `> ` 留在屏幕上
        （实测：`> ```js ` 已经成块、但每行都还挂着字面 `> `）。 */
     if (qoff) {
-      marks.push({ from: line.from, to: line.from + qoff, qmark: true, hides: [[line.from, line.from + qoff]] });
+      const quoteDepth = Math.min(3, Math.max(1, (lead.q.match(/>/g) || []).length));
+      marks.push({ from: line.from, to: line.from + qoff, qmark: true, quoteDepth, hides: [[line.from, line.from + qoff]] });
     }
     if (code || publicCodeBlockAt(ann, line.from)) { olCtx = null; continue; }
     /* 【HTML 注释·3.6.21】注释区间来自 analyzePublic 的全文分析（见文件上方 publicAnnotationsField）：
@@ -6780,6 +7060,38 @@ function scanInlineMarks(doc, mathSpans, blocks = scanFencedBlocks(doc), annotat
   }
   return marks;
 }
+// A local scan owns the entire edited line. All coordinates in a retained
+// mark belong to its source span, including payload, editable image text and
+// styled text bounds. Before that line they stay fixed. After it they shift together.
+function shiftInlineMark(mark, delta) {
+  if (!delta) return mark;
+  const moved = { ...mark, from: mark.from + delta, to: mark.to + delta,
+    hides: mark.hides.map(([a,b]) => [a + delta, b + delta]) };
+  if (mark.uInner) moved.uInner = mark.uInner.map(pos => pos + delta);
+  if (mark.payload) {
+    moved.payload = mark.payload.map(pos => pos + delta);
+    moved.editFrom = mark.editFrom + delta;
+  }
+  return moved;
+}
+
+function replaceInlineMarkLine(previous, local, before, after, delta) {
+  const prefix = [], suffix = [];
+  for (const mark of previous) {
+    if (mark.to < before.from) prefix.push(mark);
+    else if (mark.from > before.to) suffix.push(shiftInlineMark(mark, delta));
+  }
+  const combined = prefix.concat(local.map(mark => shiftInlineMark(mark, after.from)), suffix);
+  // Full scans emit comments first and can group different mark types on one
+  // line. Keep the stable source ordering established by the previous algorithm.
+  for (let i = 1; i < combined.length; i++)
+    if (combined[i].from < combined[i - 1].from) return combined.sort((a,b) => a.from - b.from);
+  return combined;
+}
+
+// Marks outside the edited physical line were carried forward by the producer.
+// Keep the proof on the transaction so it cannot retain a chain of old documents.
+const localInlineMarkEdits = new WeakSet();
 const inlineMarksField = StateField.define({
   create(state) { return scanInlineMarks(state.doc, state.field(mathSpansField).spans, state.field(markdownContext).blocks, state.field(publicAnnotationsField)); },
   update(value, tr) {
@@ -6804,10 +7116,8 @@ const inlineMarksField = StateField.define({
       const localMath = rangesTouching(tr.state.field(mathSpansField).spans, from, to).map(s => a1MapSpan(s, p => p-from));
       /* 本篇无注释标记、行首未动 ⇒ 该行不可能是真注释/缩进代码边界，空 annotations 安全。 */
       const local = scanInlineMarks(Text.of([plan.after.text]), localMath, [], EMPTY_PUBLIC_ANNOTATIONS);
-      return value.filter(m => m.to < plan.before.from || m.from > plan.before.to).map(mapMark)
-        .concat(local.map(m => ({ ...m, from: m.from+from, to: m.to+from, hides: m.hides.map(([a,b])=>[a+from,b+from]),
-          ...(m.uInner ? { uInner: m.uInner.map(p=>p+from) } : {}), ...(m.payload ? { payload: m.payload.map(p=>p+from), editFrom: m.editFrom+from } : {}) })))
-        .sort((a,b)=>a.from-b.from);
+      localInlineMarkEdits.add(tr);
+      return replaceInlineMarkLine(value, local, plan.before, plan.after, tr.newDoc.length - tr.startState.doc.length);
     }
     let touched = context.rebuilt || !plan || annotationsFresh;
     tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
@@ -6823,28 +7133,81 @@ const inlineMarksField = StateField.define({
     return value.map(mapMark);
   },
 });
-const regionIndexField = createRegionIndex(state => {
+// An interior insertion with an unchanged structural parse moves the end of the
+// edited line and both endpoints of later lines. The structure field maps both
+// container endpoints with positive association (including an exact start).
+function insertionMathContexts(previous, tr, structure, count) {
+  const rows = previous?.byKind.get("math");
+  if (!rows || rows.length !== count || !tr?.docChanged || structure?.rebuilt !== false) return null;
+  const plan = tr.state.field(editPlan);
+  if (!plan || plan.changes.length !== 1) return null;
+  const change = plan.changes[0], at = change.fromA, n = change.toB - change.fromB;
+  if (at !== change.toA || at !== change.fromB || n <= 0 || at <= plan.before.from || at >= plan.before.to)
+    return null;
+  let last = null, mapped = null;
+  const paths = new WeakMap();
+  const byLine = new Map();
+  let lastLine = null;
+  const right = p => p < at ? p : p + n;
+  function move(context) {
+    if (context === last) return mapped;
+    last = context;
+    const from = context.from > at ? context.from + n : context.from, to = right(context.to);
+    let path = context.path;
+    if (path.length && path.some(p => p.to >= at)) {
+      let current = paths.get(path);
+      if (!current) {
+        current = path.map(p => p.to < at ? p : { ...p, from: right(p.from), to: right(p.to) });
+        paths.set(path, current);
+      }
+      path = current;
+    }
+    return mapped = from === context.from && to === context.to && path === context.path ? context :
+      { depth: context.depth, lead: context.lead, indent: context.indent, from, to, path, key: context.key };
+  }
+  function remember(c) {
+    if (lastLine?.from === c.from) return lastLine;
+    lastLine = byLine.get(c.from) || c;
+    if (lastLine === c) byLine.set(c.from,c);
+    return lastLine;
+  }
+  return { rows, at, n, move, remember, byLine };
+}
+
+const regionIndexField = createRegionIndex((state, previous, tr) => {
   const base = state.field(imgBaseField), structure = state.field(markdownContext), blocks = structure.blocks;
   const contextReader = createContainerContextReader(state.doc,structure);
   const context = pos => contextReader(pos,blockAt(blocks,pos));
-  const rows = state.field(mathSpansField).spans.map(s => ({ kind: 'math', form: s.display ? 'display' : 'inline',
-    from: s.from, to: s.to, data: s, content: s.tex, context: context(s.from) }));
-  for (const m of state.field(inlineMarksField)) if (m.image) rows.push({ kind: 'image', form: m.form,
+  const spans = state.field(mathSpansField).spans;
+  const move = previous && tr ? insertionMathContexts(previous, tr, structure, spans.length) : null;
+  const rows = spans.map((s, i) => {
+    const prior = move?.rows[i];
+    let descriptor;
+    if (prior && s.from === (prior.from < move.at ? prior.from : prior.from + move.n)) {
+      descriptor = move.move(prior.context);
+    } else descriptor = context(s.from);
+    if (move) descriptor = move.remember(descriptor);
+    if (prior && s === prior.data && descriptor === prior.context) return prior;
+    return { kind: 'math', form: s.display ? 'display' : 'inline', from: s.from, to: s.to,
+      data: s, content: s.tex, context: descriptor, id: null, revision: 0, contextVersion: 0 };
+  });
+  const otherContext = pos => (move && move.byLine.get(state.doc.lineAt(pos).from)) || context(pos);
+  for (const m of state.field(inlineMarksField)) if (m.image) rows.push({ kind: 'image', form: m.form, scanOrder: rows.length,
     from: m.from, to: m.to, data: m, payload: m.payload, editFrom: m.editFrom,
     content: [m.image.src, m.image.alt, m.image.title, m.image.width, m.image.height, m.image.align],
-    context: contextReader(m.from,null,base) });
+    context: move && base === 0 && !blockAt(blocks,m.from) ? otherContext(m.from) : contextReader(m.from,null,base) });
   const diagrams = new Map(state.field(mermaidBlocksField).map(b => [b.from, b]));
   const markdownFences = new Map(state.field(markdownFenceBlocksField).map(b => [b.from, b]));
   for (const b of blocks) {
     const diagram = diagrams.get(b.from), mdFence = markdownFences.get(b.from);
     rows.push({ kind: diagram ? 'mermaid' : mdFence ? 'markdown' : 'code', form: b.char,
       from: b.from, to: b.to, data: diagram || mdFence || b, sourceOwned: !diagram && !mdFence,
-      content: diagram?.src ?? mdFence?.src ?? null, context: context(b.from) });
+      content: diagram?.src ?? mdFence?.src ?? null, context: otherContext(b.from) });
   }
   for (const t of state.field(tableDataField)) rows.push({ kind: 'table', from: t.from, to: t.to,
-    data: t, sourceOwned: true, content: null, context: context(t.from) });
+    data: t, sourceOwned: true, content: null, context: otherContext(t.from) });
   return rows;
-}, [imgBaseField]);
+}, [imgBaseField], true);
 const regionSessionField = createRegionSession(regionIndexField);
 // Normal editing needs a small end margin. An active image/source session needs
 // the viewport-sized margin used by the locked CM6 scrollPastEnd implementation
@@ -7012,7 +7375,9 @@ function markInHeadingSpan(spans, from, to) {
   return hit >= 0 && to <= spans[hit].to;
 }
 
-const inlineMarkDecorations = EditorView.decorations.compute(["selection", EditorState.readOnly, lineStylesField, inlineMarksField, tableDataField, tableSourceRangeField, tablePointerFreezeField, imgBaseField, imgPreviewField, regionIndexField, regionSessionField], (state) => {
+const quotePrefixDecorations = [1, 2, 3].map(depth => Decoration.replace({ widget: new QuoteMarkWidget(depth) }));
+const hiddenInlineDelimiter = Decoration.replace({});
+function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)) {
   const out = [];
   const tables = state.field(tableDataField, false) || [];
   const inTable = (pos) => tables.some((t) => pos >= t.from && pos <= t.to);   // 表格行走块级 widget，行内装饰必须让位
@@ -7033,7 +7398,7 @@ const inlineMarkDecorations = EditorView.decorations.compute(["selection", Edito
         : null;
     return !!headingSpans && markInHeadingSpan(headingSpans, from, to);
   };
-  for (const mark of state.field(inlineMarksField)) {
+  for (const mark of marks) {
     const inSel = state.selection.ranges.some((r) => r.from <= mark.to && r.to >= mark.from);
     const frozenHeading = inSel && inHeadingLine(mark.from, mark.to);
     /* 【图片优先判】先于 "inSel ⇒ 显源码"：data URI 一旦展开就是 90 万字符回灌 DOM，
@@ -7053,8 +7418,7 @@ const inlineMarkDecorations = EditorView.decorations.compute(["selection", Edito
     }
     if (mark.qmark) {
       if (inTable(mark.from)) continue;                          // 引用区表格：竖条/缩进由 widget 自己画
-      const depth = Math.min(3, Math.max(1, (state.doc.sliceString(mark.from, mark.to).match(/>/g) || []).length));
-      out.push(Decoration.replace({ widget: new QuoteMarkWidget(depth) }).range(mark.from, mark.to));
+      out.push(quotePrefixDecorations[mark.quoteDepth - 1].range(mark.from, mark.to));
       continue;
     }
     if (mark.href && !inTable(mark.from)) {
@@ -7090,16 +7454,61 @@ const inlineMarkDecorations = EditorView.decorations.compute(["selection", Edito
       const head = state.selection.main.head;
       const hl = state.doc.lineAt(head);
       if (head >= hl.from && head <= hl.to && mark.to >= hl.from && mark.from <= hl.to) continue;
-      for (const [a, b] of mark.hides) out.push(Decoration.replace({}).range(a, b));
+      for (const [a, b] of mark.hides) out.push(hiddenInlineDelimiter.range(a, b));
       continue;
     }    if (mark.bullet) { out.push(Decoration.replace({ widget: new BulletWidget() }).range(mark.from, mark.to)); continue; }
     /* 【有序列表】序号 widget（Typora 观感：1.  顶替源码里的 1. ——与 • 同一套 F7 规则）。 */
     if (mark.ordered) {
       out.push(Decoration.replace({ widget: new OrderedWidget(mark.ordered) }).range(mark.from, mark.to)); continue;
     }
-    for (const [a, b] of mark.hides) out.push(Decoration.replace({}).range(a, b));
+    for (const [a, b] of mark.hides) out.push(hiddenInlineDelimiter.range(a, b));
   }
   return Decoration.set(out, true);
+}
+
+const inlineMarkDependencies = [lineStylesField, inlineMarksField, tableDataField, tableSourceRangeField,
+  tablePointerFreezeField, imgBaseField, imgPreviewField, regionIndexField, regionSessionField];
+
+function patchInlineMarkDecorations(value, tr, marks) {
+  const before = tr.startState, after = tr.state, plan = after.field(editPlan);
+  if (!localInlineMarkEdits.has(tr) || !plan || tr.effects.length || tr.reconfigured ||
+      before.readOnly !== after.readOnly || before.selection.ranges.length !== 1 || after.selection.ranges.length !== 1) return null;
+  const left = before.selection.main, right = after.selection.main;
+  if (!left.empty || !right.empty || left.head < plan.before.from || left.head > plan.before.to ||
+      right.head < plan.after.from || right.head > plan.after.to) return null;
+  for (const state of [before, after]) {
+    if (state.field(regionSessionField).imageId || state.field(tablePointerFreezeField) || state.field(tableSourceRangeField)) return null;
+  }
+  const oldIndex = before.field(regionIndexField), nextIndex = after.field(regionIndexField);
+  for (const id of nextIndex.invalidated) {
+    if ((nextIndex.byId.get(id) || oldIndex.byId.get(id))?.kind !== 'math') return null;
+  }
+  // Underlines encode source coordinates in a DOM attribute and images retain
+  // their source region. Moving either requires publishing a new decoration.
+  const currentLine = [];
+  for (const mark of marks) {
+    if (mark.to < plan.after.from) continue;
+    if (mark.from > plan.after.to) {
+      if (mark.uOnly || mark.image) return null;
+    } else {
+      if (mark.from < plan.after.from || mark.to > plan.after.to) return null;
+      currentLine.push(mark);
+    }
+  }
+  const additions = buildInlineMarkDecorations(after, currentLine), add = [];
+  additions.between(plan.after.from, plan.after.to, (from, to, deco) => add.push(deco.range(from, to)));
+  return value.map(tr.changes).update({ filterFrom: plan.after.from, filterTo: plan.after.to, filter: () => false, add, sort: true });
+}
+
+const inlineMarkDecorations = StateField.define({
+  create: state => buildInlineMarkDecorations(state),
+  update(value, tr) {
+    const after = tr.state, marks = after.field(inlineMarksField);
+    if (!tr.docChanged && !tr.selection && !tr.reconfigured && tr.startState.readOnly === after.readOnly &&
+        inlineMarkDependencies.every(field => tr.startState.field(field) === after.field(field))) return value;
+    return (tr.docChanged && patchInlineMarkDecorations(value, tr, marks)) || buildInlineMarkDecorations(after, marks);
+  },
+  provide: field => EditorView.decorations.from(field),
 });
 
 /** 无序列表圆点（Typora 观感：• 顶替 -/+/＊ 记号） */
@@ -7141,22 +7550,26 @@ class InlineFloatWidget extends WidgetType {
   }
   eq(other) { return other.tex === this.tex && other.display === this.display && other.from === this.from && other.to === this.to && other.texFrom === this.texFrom
     && other.region?.id === this.region?.id && other.region?.contextVersion === this.region?.contextVersion; }
-  toDOM(view) {
-    const box = document.createElement("span");
-    box.className = "mp-inline-float" + (this.display ? " mp-inline-float-display" : "");
+  bindContent(box, view) {
     if (this.region) { box.dataset.mpRegion = this.region.id; bindContainer(box, this.region.context, false); }
-    const lease = this.region ? rendererLifecycle.mount(view,this.region,box) : null;
     if (this.from != null) box.dataset.mpFrom = String(this.from);
     if (this.to != null) box.dataset.mpTo = String(this.to);
     if (this.texFrom != null) box.dataset.mpTexFrom = String(this.texFrom);
     const html = renderMathHTML(this.tex, this.display);
     if (html != null) box.innerHTML = html;
     else box.textContent = this.tex;
+    return this.region ? rendererLifecycle.mount(view, this.region, box) : null;
+  }
+  toDOM(view) {
+    const box = document.createElement("span");
+    box.className = "mp-inline-float" + (this.display ? " mp-inline-float-display" : "");
+    const lease = this.bindContent(box, view);
     // 【点预渲染框 ⇒ 精确回源码】浮层是渲染体，不是死图：点哪个字形就落到源码里那个
     // token（与点渲染体同一套 K10 五级判定）。此前 pointer-events:none，点击直接穿到
     // 被盖住的下一行——用户实测「点框里的 λ，光标飞到别处、公式塌回渲染态」。
     box.addEventListener("mousedown", (e) => {
-      if ((lease && !lease.valid()) || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
+      const current = floatRegistry.get(view)?.get(box);
+      if (!current || (current.lease && !current.lease.valid()) || e.button !== 0 || e.ctrlKey || e.metaKey || e.altKey) return;
       // Native scrollbar reading must not dispatch a glyph selection or block
       // Chromium's default scrolling. Stop only CM's bubbling mouse handler.
       if (floatScrollbarHit(box, e)) { e.stopPropagation(); return; }
@@ -7169,11 +7582,47 @@ class InlineFloatWidget extends WidgetType {
         e.preventDefault(); e.stopPropagation();
       }
     });
-    registerFloat(view, box, lease);
+    registerFloat(view, box, lease, this);
     return box;
   }
+  updateDOM(box, view, previous) {
+    const entries = floatRegistry.get(view), entry = entries?.get(box);
+    const region = this.region, index = view.state.field(regionIndexField);
+    if (!entry?.geometry || entry.phase !== 2 || !region || this.display || previous.display ||
+        view.compositionStarted || view.composing || !box.isConnected || !view.dom.contains(box) ||
+        box.contains(view.dom.ownerDocument.activeElement) || entry.lease?.epoch !== index.epoch ||
+        !entry.widget.eq(previous) || previous.region?.id !== region.id ||
+        previous.region.contextVersion !== region.contextVersion || previous.from !== this.from ||
+        previous.texFrom !== this.texFrom || previous.tex === this.tex || index.byId.get(region.id) !== region ||
+        region.kind !== 'math' || region.from !== this.from || region.to !== this.to || region.data.tex !== this.tex ||
+        region.data.texFrom !== this.texFrom || !view.state.field(regionSessionField).presentation.get(region.id)?.preview ||
+        entry.geometry.layoutVersion !== floatLayoutVersion) return false;
+
+    const geometry = entry.geometry, lease = this.bindContent(box, view);
+    const next = { widget: this, lease, phase: 0, inherited: geometry, afterMeasureQueued: true };
+    entries.set(box, next);
+    box.style.height = 'auto';
+    box.style.visibility = 'hidden';
+    box.dataset.mpPlacement = 'pending';
+
+    // CM scrolls to its input target after measure writes. Let that cycle run
+    // before measuring the new source anchors and the new TeX's natural size.
+    positionInlineFloats(view);
+    const win = view.dom.ownerDocument.defaultView;
+    const frame = win.requestAnimationFrame(() => {
+      if (entries.get(box) !== next) return;
+      next.afterMeasureQueued = false;
+      if (next.phase === 1 && next.inherited && floatLayoutVersion === geometry.layoutVersion && lease.valid())
+        positionInlineFloats(view);
+    });
+    lease.cleanup(() => win.cancelAnimationFrame(frame));
+    return true;
+  }
   get estimatedHeight() { return -1; } // 纯浮动层：不参与高度图
-  destroy(dom) { unregisterFloat(dom); rendererLifecycle.release(dom); }
+  destroy(dom) {
+    const entry = floatRegistry.get(floatOwners.get(dom))?.get(dom);
+    if (entry && entry.widget.eq(this)) { unregisterFloat(dom); rendererLifecycle.release(dom); }
+  }
   ignoreEvent() { return false; }
 }
 /** 浮动预览框内点击 → 源码精确落位（与点渲染体同一套 K10 五级判定）。
@@ -7253,7 +7702,11 @@ const mathGlyphDragStyle = EditorView.mouseSelectionStyle.of((owner, down) => {
   return {
     update(update) {
       if (update.docChanged) conceded = true;
-      if (update.transactions.some(tr => tr.selection === last)) last = update.state.selection;
+      for (const tr of update.transactions) {
+        if (tr.selection && (tr.selection === last || mathFencePointerWrites.get(last) === tr.selection)) {
+          last = tr.newSelection;
+        }
+      }
     },
     get(event, extend) {
       if (conceded || owner.composing || !owner.state.selection.eq(last)) { conceded = true; return owner.state.selection; }
@@ -7347,10 +7800,10 @@ window.addEventListener('storage', event => {
     applyEnginePrefs(); mpPrefNotify(['pageWidth']);
   }
 });
-function registerFloat(v, box, lease) {
+function registerFloat(v, box, lease, widget) {
   let entries=floatRegistry.get(v);if(!entries)floatRegistry.set(v,entries=new Map());
   floatViews.add(v);
-  entries.set(box,{lease,phase:0});floatOwners.set(box,v);
+  entries.set(box,{lease,widget,phase:0});floatOwners.set(box,v);
   positionInlineFloats(v);
 }
 function unregisterFloat(box) {
@@ -7400,8 +7853,17 @@ function positionInlineFloats(inputView) {
         const left = Math.max(columnLeft, lr.left + (line.clientLeft + px(ls, 'paddingLeft')) * lz);
         const right = Math.min(columnRight, lr.right - (px(ls, 'paddingRight') + px(ls, 'borderRightWidth')) * lz);
         if(right<=left)continue;
-        const base={f,entry,phase:entry.phase,id:region.id,contextVersion:region.contextVersion,from,to,maxWidth:(right-left)/z};
-        if(!entry.phase){measured.rows.push({...base,widthOnly:true});continue;}
+        const resetScroll = !!entry.inherited && !entry.phase && f.scrollLeft !== 0;
+        const base={f,entry,phase:entry.phase,id:region.id,contextVersion:region.contextVersion,from,to,maxWidth:(right-left)/z,parent,line,zoom:z,resetScroll};
+        const previous = entry.inherited;
+        const sameWidth = previous && previous.layoutVersion === measured.layoutVersion &&
+          previous.parent === parent && previous.line === line && previous.zoom === z &&
+          previous.width === base.maxWidth && previous.appliedWidth === f.style.maxWidth;
+        if (!entry.phase || previous && !sameWidth) {
+          measured.rows.push({...base,widthOnly:true,keepWidth:!!sameWidth});
+          continue;
+        }
+        if (previous && entry.afterMeasureQueued) continue;
         const pr = parent.getBoundingClientRect(), r = f.getBoundingClientRect();
         const naturalWidth = r.width + Math.max(0, f.scrollWidth - f.clientWidth) * z;
         // The preview is a zero-length widget at `to`. Bias toward the source
@@ -7441,7 +7903,14 @@ function positionInlineFloats(inputView) {
         const styles = row.widthOnly ? {maxWidth:row.maxWidth+'px',height:'auto',maxHeight:'none',overflowY:'hidden',visibility:'hidden'} : row.hidden ? {visibility:'hidden'} : {left: row.left + 'px', top: row.top + 'px', maxWidth: row.maxWidth + 'px',boxSizing:'border-box',height:row.maxHeight+'px',maxHeight:'none',overflowY:'hidden', visibility: 'visible', zIndex: '20'};
         f.dataset.mpPlacement = row.widthOnly?'pending':row.hidden?'no-room':row.overlay?'overlay':row.constrained?'constrained':'free';
         for (const [key, value] of Object.entries(styles)) if (f.style[key] !== value) f.style[key] = value;
-        row.entry.phase++;settle ||= row.widthOnly;
+        if (row.resetScroll) f.scrollLeft = 0;
+        if (!row.keepWidth) row.entry.inherited = null;
+        row.entry.geometry = row.widthOnly || row.hidden ? null : {
+          parent: row.parent, line: row.line, zoom: row.zoom, width: row.maxWidth,
+          appliedWidth: f.style.maxWidth, layoutVersion: measured.layoutVersion,
+        };
+        row.entry.phase = row.widthOnly ? 1 : 2;
+        settle ||= row.widthOnly && !(row.keepWidth && row.entry.afterMeasureQueued);
       }
       if(settle)settleFloats(v,measured.epoch,measured.layoutVersion);
     },
@@ -7468,7 +7937,12 @@ const autoBreakMath = ViewPlugin.fromClass(class {
     // · 组字态另有 view.composing 闸（见 autoBreakCheck 首行），两道一起兜。
     const plainType = u.transactions.some((tr) => tr.isUserEvent("input.type") && !tr.isUserEvent("input.type.compose"));
     if (!plainType) return;
-    const { doc, selection } = u.state, serial = viewportIntent.serial(this.view);
+    const { doc, selection } = u.state, head = selection.main.head;
+    // Auto-break can only apply immediately after a closing double dollar.
+    // Ordinary edits do not need a frame callback or a Markdown context lookup.
+    if (selection.ranges.length !== 1 || !selection.main.empty || head < 2 ||
+        doc.sliceString(head - 2, head) !== '$$') return;
+    const serial = viewportIntent.serial(this.view);
     this.raf = requestAnimationFrame(() => {
       this.raf = 0;
       const v = this.view;
@@ -8049,16 +8523,25 @@ function imgPrefetch(src) {
   };
   run();
 }
+// The clipboard consumes images in scanner order. HTML and Markdown images
+// on the same line can be discovered in a different order from their offsets.
+function imageRegionsInScanOrder(regions) {
+  return regions.sort((a, b) => a.scanOrder - b.scanOrder);
+}
+
 /** 选区里"被完整包含"的图片 mark（用于 copy 补口味）。 */
 function imagesInSelection(state) {
-  const marks = state.field(inlineMarksField, false) || [];
-  const out = [];
-  for (const m of marks) {
-    if (!m.image) continue;
-    const inside = state.selection.ranges.some((r) => !r.empty && r.from <= m.from && r.to >= m.to);
-    if (inside) out.push(m.image);
+  const ranges = state.selection.ranges;
+  if (!ranges.some(r => !r.empty)) return [];
+  const index = state.field(regionIndexField, false);
+  const selected = [];
+  for (const range of ranges) {
+    if (range.empty) continue;
+    for (const image of regionsBetween(index, range.from, range.to, 'image')) {
+      if (range.from <= image.from && image.to <= range.to) selected.push(image);
+    }
   }
-  return out;
+  return imageRegionsInScanOrder(selected).map(image => image.data.image);
 }
 /** 【选区优先预取·2026-10-17 实测缺陷】复制是**同步**事件、不能 await，所以图片必须在按下 Ctrl+C
  *  之前就已经在 `imgBlobs` 里。改前只有"视口 ±20 行、单轮最多 8 张、按文档顺序"的惰性预取 ⇒
@@ -8094,17 +8577,17 @@ function scheduleImgPrefetch(view) {
       imgPrefetchIdle = 0;
       try {
         prefetchSelectionImages(view);
-        const marks = view.state.field(inlineMarksField, false) || [];
+        const index = view.state.field(regionIndexField, false);
+        if (!index?.byKind.get('image')?.length) return;
         const doc = view.state.doc;
         const vp = view.viewport;
-        const firstLine = doc.lineAt(vp.from).number - 20;
-        const lastLine = doc.lineAt(vp.to).number + 20;
+        const from = doc.line(Math.max(1, doc.lineAt(vp.from).number - 20)).from;
+        const to = doc.line(Math.min(doc.lines, doc.lineAt(vp.to).number + 20)).to;
         let done = 0;
-        for (const m of marks) {
-          if (!m.image || !m.image.src) continue;
-          const ln = doc.lineAt(m.from).number;
-          if (ln < firstLine || ln > lastLine) continue;
-          imgPrefetch(m.image.src);
+        for (const region of imageRegionsInScanOrder(regionsBetween(index, from, to, 'image'))) {
+          const image = region.data.image;
+          if (region.from < from || !image.src) continue;
+          imgPrefetch(image.src);
           if (++done >= 8) break;
         }
       } catch { /* 忽略 */ }
@@ -8740,7 +9223,7 @@ ${editorKaiRuleCss()}
    这时必须允许横向滚动，否则 overflow:hidden 会把字直接裁掉（实测基线 800px@150% 有 3 格被裁）。
    .mp-row 上原本是 overflow:hidden，这里对"含公式的格"显式改回 auto。
    配合下面按列宽分档的内边距，常规格不会出现滚动条（内容放得下就没有可滚距离）。 */
-.mp-row td:has(.mp-cm6-math) {
+.mp-row td.mp-cell-has-math, .mp-row td.mp-cell-editing:has(.mp-cm6-math) {
   padding-inline: var(--mp-cell-pad-x, 16px);
   overflow-x: auto; overflow-y: hidden;
 }
@@ -8797,10 +9280,11 @@ ${editorKaiRuleCss()}
   user-select: none;                              /* 拖选代码时不会把号选进去 */
   pointer-events: none;
 }
-/* 位数自适应：10 行以内 1ch，100 行以内 2ch，更多 3ch。 */
-.cm-content:has(.cm-line.mp-code[data-mp-n="10"]) { --mp-codeln: 1ch; }
-.cm-content:has(.cm-line.mp-code[data-mp-n="100"]) { --mp-codeln: 2ch; }
-.cm-content:has(.cm-line.mp-code[data-mp-n="1000"]) { --mp-codeln: 3ch; }
+/* Only gutter labels use this width. A virtualized code line entering or leaving
+   the viewport must not invalidate inherited styles throughout nearby math tables. */
+.cm-content:has(> .cm-line.mp-code[data-mp-n="10"]) .cm-line.mp-code[data-mp-n]::before { --mp-codeln: 1ch; }
+.cm-content:has(> .cm-line.mp-code[data-mp-n="100"]) .cm-line.mp-code[data-mp-n]::before { --mp-codeln: 2ch; }
+.cm-content:has(> .cm-line.mp-code[data-mp-n="1000"]) .cm-line.mp-code[data-mp-n]::before { --mp-codeln: 3ch; }
 /* 【有序列表】序号观感与圆点同族：等宽数字（tabular-nums）＋一点右空隙，避免 10 项以上串位。 */
 .mp-ordered { color: var(--mp-muted); font-variant-numeric: tabular-nums; padding-right: 2px; }
 /* 选区里的公式（光标不在其中）＝保持渲染 ＋ 选中底色。原生 ::selection 盖不到 widget 内部字形，
@@ -10730,7 +11214,7 @@ function boot(content) {
             LanguageDescription.of({ name: "shell", alias: ["bash", "sh"], support: new LanguageSupport(StreamLanguage.define(shell)) }),
             LanguageDescription.of({ name: "xml", alias: ["html"], support: new LanguageSupport(StreamLanguage.define(xml)) }),
           ],
-        })),
+        }), true, { staticCodeHTML: true }),
         syntaxHighlighting(mdHighlight),
         mathDecorations, // 派生层（行内）：selection+预计算 spans → 投影/源码切换＋编辑浮动预览
         mathSpansField, // 数据层：仅文档变化时重扫（选区变化零重扫）
@@ -10831,6 +11315,8 @@ function boot(content) {
           if (u.docChanged) sourceRevision++;
           commands.changed(u);
           liveClient.observe(u);
+          if (u.selectionSet && u.transactions.some(tr => tr.isUserEvent('select.pointer') || tr.isUserEvent('select.search')))
+            readingPosition.noteNavigation();
           /* Reading source intent: identity staleness first, then intent-serial
            * staleness on explicit selection transactions, then the projection
            * rule — a read-only DOM readback (exact userEvent 'select', same
@@ -10910,6 +11396,7 @@ function boot(content) {
         EditorView.viewportMargin.compute(["doc", mathSpansField, tableDataField], state =>
           state.doc.length > 50000 && (state.field(mathSpansField).spans.length > 128 ||
             state.field(tableDataField).length > 16) ? 300 : 1000),
+        scrollFontPreparation(ViewPlugin, { regionIndexField, markdownContext, cellComposing: () => cellComposing }),
         tailSpace,
       ],
     }),
@@ -11120,6 +11607,7 @@ function boot(content) {
     if (!e.ctrlKey && !e.metaKey) return;
     if (e.target && e.target.closest && e.target.closest(".mp-toolbar")) return;   // 岛上滚轮不缩放
     e.preventDefault();
+    if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
     mpZoomBy(e.deltaY < 0 ? MP_ZOOM_STEP : -MP_ZOOM_STEP);
     scheduleCellOverlay();
   }, { passive: false, capture: true });
@@ -11578,7 +12066,17 @@ function boot(content) {
   /* 【AI 选区润色】安装内核并把 open() 交给菜单/快捷键（extras.js 读 window.mpSelectionRewrite）。
      契约：installSelectionRewrite({getView, toast}) —— toast 用同一个提示通道。 */
   try {
-    const rewrite = installSelectionRewrite({ getView: () => view, toast: extras.toast });
+    const rewrite = installSelectionRewrite({
+      getView: () => view,
+      toast: extras.toast,
+      scopeOf: v => v.state.field(regionIndexField).epoch,
+      canSeparateAt(v, pos) {
+        const index = v.state.field(regionIndexField);
+        if (pos <= (frontMatterOf(v.state.doc)?.to ?? -1)) return false;
+        return !['math', 'table', 'code', 'markdown', 'mermaid', 'image']
+          .some(kind => regionAt(index, pos, kind, false));
+      },
+    });
     window.mpSelectionRewrite = rewrite;
   } catch (e) { console.error('[selection-rewrite] 安装失败', e); }
   // 【首帧】登记表刚就位，立刻按用户所选配色重绘一次。这一段与上面的 boot 同属一个同步任务，

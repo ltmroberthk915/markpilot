@@ -9,12 +9,50 @@ const lowerBound = (rows, pos) => {
   return lo;
 };
 
+// A single insertion shifts starts on its right and ends strictly past it.
+// Each mapping is injective, so a complete match of an unambiguous index
+// retains every identity, including regions whose contents or context changed.
+function insertionPriors(previous, rawRegions, changes) {
+  if (!previous?.uniqueKeys || !changes || previous.regions.length !== rawRegions.length) return null;
+  let at = -1, size = 0;
+  changes.iterChangedRanges((a, b, c, d) => {
+    size = at === -1 && a === b && a === c ? d - c : 0;
+    at = a;
+  });
+  if (!(size > 0)) return null;
+  const matches = (raw, prior) => prior && (prior.form || '') === (raw.form || '') &&
+    !!prior.sourceOwned === !!raw.sourceOwned &&
+    prior.from + (prior.from >= at ? size : 0) === raw.from &&
+    prior.to + (prior.to > at ? size : 0) === raw.to;
+  // The last raw entry must be the final entry of its own kind. Check this
+  // before walking large leading buckets when a literal's right edge grows.
+  const last = rawRegions[rawRegions.length - 1];
+  if (last && !matches(last, previous.byKind.get(last.kind)?.at(-1))) return null;
+  const cursors = new Map();
+  let kind, cursor;
+  const nextPrior = raw => {
+    if (!cursor || kind !== raw.kind) {
+      kind = raw.kind;
+      cursor = cursors.get(kind);
+      if (!cursor) {
+        const rows = previous.byKind.get(kind);
+        if (!rows) return null;
+        cursors.set(kind, cursor = { rows, next: 0 });
+      }
+    }
+    return cursor.rows[cursor.next++];
+  };
+  for (const raw of rawRegions) if (!matches(raw, nextPrior(raw))) return null;
+  // Replay the verified correspondence during materialization. Even a late
+  // rejection allocated just one cursor per kind, never one entry per region.
+  for (const c of cursors.values()) c.next = 0;
+  return nextPrior;
+}
+
 // Producers own recognition. This adapter only reconciles their current ranges;
 // selection and geometry transactions do not parse, clone, or map anything.
-export function createRegionIndex(readRegions, dependencies = []) {
-  function build(state, previous, changes) {
-    const epoch = previous?.epoch ?? ++nextEpoch;
-    let nextId = previous?.nextId ?? 0;
+export function createRegionIndex(readRegions, dependencies = [], ownsRows = false) {
+  function keyedPriors(rawRegions, previous, changes) {
     const old = new Map(), rightEnds = new Map();
     const unique = (map,key,r) => map.set(key,map.has(key) ? null : r);
     // Collect changed ranges once; prior regions are already sorted by `from`,
@@ -43,7 +81,7 @@ export function createRegionIndex(readRegions, dependencies = []) {
       unique(old,key,r);
       if (r.sourceOwned && changes) unique(rightEnds,keyOf(r,from,changes.mapPos(r.to,1)),r);
     }
-    const rawRegions = readRegions(state), rawKeys = rawRegions.map(r=>keyOf(r)), counts = new Map();
+    const rawKeys = rawRegions.map(r=>keyOf(r)), counts = new Map();
     for (const key of rawKeys) counts.set(key,(counts.get(key)||0)+1);
     // Reserve every exact successor first. A boundary fallback must not borrow
     // an identity already retained by another region, or resolve an ambiguity.
@@ -51,52 +89,91 @@ export function createRegionIndex(readRegions, dependencies = []) {
       const prior = counts.get(rawKeys[i]) === 1 && old.get(rawKeys[i]);
       return prior && !!prior.sourceOwned === !!raw.sourceOwned ? prior : null;
     }), claimed = new Set(priors.filter(Boolean));
-    const invalidated = new Set();
-    const regions = rawRegions.map((raw,i) => {
-      let prior = priors[i];
+    if (rightEnds.size && claimed.size < rawRegions.length) rawRegions.forEach((raw,i) => {
       const key = rawKeys[i];
-      if (!prior && raw.sourceOwned && !old.has(key) && counts.get(key) === 1) {
+      if (!priors[i] && raw.sourceOwned && !old.has(key) && counts.get(key) === 1) {
         const candidate = rightEnds.get(key);
-        if (candidate && !claimed.has(candidate)) { prior=candidate; claimed.add(candidate); }
+        if (candidate && !claimed.has(candidate)) { priors[i]=candidate; claimed.add(candidate); }
       }
+    });
+    return { priors, uniqueKeys: counts.size === rawRegions.length };
+  }
+  function build(state, previous, changes, tr) {
+    const epoch = previous?.epoch ?? ++nextEpoch;
+    let nextId = previous?.nextId ?? 0;
+    const rawRegions = readRegions(state, previous, tr);
+    const matched = insertionPriors(previous,rawRegions,changes);
+    const {priors,uniqueKeys} = matched ? {priors:null,uniqueKeys:true} : keyedPriors(rawRegions,previous,changes);
+    const invalidated = new Set();
+    // An owning reader hands off a fresh array of new plain drafts and existing immutable regions.
+    const regions = ownsRows ? rawRegions : new Array(rawRegions.length);
+    for (let i = 0; i < rawRegions.length; i++) {
+      const raw = rawRegions[i];
+      const prior = matched ? matched(raw) : priors[i];
       // Large literal-source owners need no whole-range string on each key.
       // ChangeDesc uses the prior document's coordinates, including boundaries.
       const sameContent = prior && (raw.sourceOwned && prior.sourceOwned
         ? !changes?.touchesRange(prior.from,prior.to)
         : sameValue(raw.content, prior.content));
       const sameContext = prior && raw.context.key === prior.context.key;
+      if (raw === prior && sameContent && sameContext) {
+        regions[i] = prior;
+        continue;
+      }
       const id = prior?.id ?? `${epoch}:${++nextId}`;
       if (!prior || !sameContent || !sameContext) invalidated.add(id);
-      return { ...raw, id,
-        revision: prior ? prior.revision + (sameContent ? 0 : 1) : 0,
-        contextVersion: prior ? prior.contextVersion + (sameContext ? 0 : 1) : 0 };
-    }).sort((a, b) => a.from - b.from || b.to - a.to || a.kind.localeCompare(b.kind));
+      const row = ownsRows && raw.id == null ? raw : {...raw};
+      row.id = id;
+      row.revision = prior ? prior.revision + (sameContent ? 0 : 1) : 0;
+      row.contextVersion = prior ? prior.contextVersion + (sameContext ? 0 : 1) : 0;
+      regions[i] = row;
+    }
+    regions.sort((a, b) => a.from - b.from || b.to - a.to || a.kind.localeCompare(b.kind));
     const byKind = new Map(), byId = new Map();
+    let maxEnds = null;
     for (const r of regions) {
       byId.set(r.id, r);
-      if (!byKind.has(r.kind)) byKind.set(r.kind, []);
-      byKind.get(r.kind).push(r);
+      const rows = byKind.get(r.kind);
+      if (!rows) byKind.set(r.kind, [r]);
+      else {
+        if (r.to < rows[rows.length - 1].to) {
+          if (!maxEnds) maxEnds = new Map();
+          maxEnds.set(r.kind, null);
+        }
+        rows.push(r);
+      }
     }
-    for (const r of previous?.regions || []) if (!byId.has(r.id)) invalidated.add(r.id);
+    // An inline span within a display can end ahead of its outer span.
+    // Only these kinds need a second bound when looking back from a cursor.
+    if (maxEnds) for (const kind of maxEnds.keys()) {
+      const ends = [];
+      let right = -1;
+      for (const r of byKind.get(kind)) {
+        right = Math.max(right, r.to);
+        ends.push(right);
+      }
+      maxEnds.set(kind, ends);
+    }
+    if (!matched && previous) for (const r of previous.regions) if (!byId.has(r.id)) invalidated.add(r.id);
     // Delta relative to the directly preceding index. All consumers read it;
     // selection-only reuse must never treat it as a pending/consumable queue.
-    return { epoch, nextId, regions, byId, byKind, invalidated, version: (previous?.version ?? -1) + 1 };
+    return { epoch, nextId, regions, byId, byKind, maxEnds, uniqueKeys, invalidated, version: (previous?.version ?? -1) + 1 };
   }
   return StateField.define({
     create: state => build(state),
     update(value, tr) {
       if (!tr.docChanged && dependencies.every(f => tr.startState.field(f, false) === tr.state.field(f, false))) return value;
-      return build(tr.state, value, tr.changes);
+      return build(tr.state, value, tr.changes, tr);
     },
   });
 }
 
 export function regionAt(index, pos, kind, inclusive = true) {
   const rows = index?.byKind.get(kind) || [];
+  const ends = index?.maxEnds?.get(kind);
   let at = lowerBound(rows, pos + 1) - 1;
-  // Regions of a single type are nonoverlapping. Endpoint inclusion is a command
-  // policy, never evidence of an explicit preview activation.
-  for (; at >= 0 && rows[at].to >= pos; at--) {
+  // Prefer the last matching start. Strict endpoints can still belong to an outer span.
+  for (; at >= 0 && (ends?.[at] ?? rows[at].to) >= pos; at--) {
     const r = rows[at];
     if (inclusive ? r.from <= pos && pos <= r.to : r.from < pos && pos < r.to) return r;
   }
@@ -105,8 +182,9 @@ export function regionAt(index, pos, kind, inclusive = true) {
 
 export function regionsBetween(index, from, to, kind) {
   const rows = index?.byKind.get(kind) || [];
+  const ends = index?.maxEnds?.get(kind);
   let at = lowerBound(rows, from);
-  while (at > 0 && rows[at - 1].to >= from) at--;
+  while (at > 0 && (ends?.[at - 1] ?? rows[at - 1].to) >= from) at--;
   const out = [];
   for (; at < rows.length && rows[at].from <= to; at++) if (rows[at].to >= from) out.push(rows[at]);
   return out;

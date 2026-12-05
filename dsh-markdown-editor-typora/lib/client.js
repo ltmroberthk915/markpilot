@@ -822,7 +822,7 @@ function applyMirrorDelta(mirror,event){
     function normalizeReviewRecord(raw, path, baseVersion) {
       let value = raw;
       if (typeof raw === "string") { try { value = JSON.parse(raw); } catch { return null; } }
-      if (!value || (value.v !== 1 && value.v !== 2)) return null;
+      if (!value || ![1, 2, 3].includes(value.v)) return null;
       if (String(value.pathKey || "") !== reviewPathKey(path)) return null;
       if (typeof baseVersion !== "string" || !baseVersion || value.baseVersion !== baseVersion) return null;
       if (!Array.isArray(value.groups) || value.groups.length === 0 || value.groups.length > 20) return null;
@@ -845,6 +845,10 @@ function applyMirrorDelta(mirror,event){
       if (!Array.isArray(value.groups)) return "retry";
       if (value.groups.length !== record.groups.length || value.groups.some((g, i) =>
         !g || g.groupId !== record.groups[i] || g.undoneAt != null)) return "invalid";
+      // v3 records were paired with an explicit save receipt for this disk
+      // version. They can display historical differences even when automatic
+      // undo is ambiguous. The host still validates every undo separately.
+      if (record.v === 3) return "verified";
       if (value.reviewRestorable === true || (value.reviewRestorable == null && value.chainOk === true)) return "verified";
       if (value.reviewRestorable !== false && value.chainOk !== false) return "retry";
       const reason = value.reviewRestorableReason || value.chainReason;
@@ -9691,8 +9695,7 @@ const __test = {
           }else if(pending.opts.discard){clearRecoverySlot(null,doc.absPath);doc.recovery=null;clearPersistedReview();}
           if(doc.dead){persistCurrentRecovery();return;}
           if (doc.review) {
-            const multi = reviewIsMulti(doc.review);
-            showPhase("review", "AI 修改了 " + doc.review.count + " 处" + (multi ? "（共 " + doc.review.groups.length + " 组）" : "") + "，保存前请确认");
+            showReview();
           } else {
             showPhase(doc.dirty?'dirty':'ready',restore?'已恢复未保存内容（未写盘，按 Ctrl+S 保存）':pending.firstOpen?'':'已同步磁盘更新');
           }
@@ -9837,13 +9840,11 @@ const __test = {
             doc.reviewDiff = null;
             doc.reviewDiffMeta = null;
             setUi((prev) => ({ ...prev, reviewDiff: null }));
-            const multi = reviewIsMulti(doc.review);
-            showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处' + (multi ? '（共 ' + doc.review.groups.length + ' 组）' : '') + '，保存前请确认');
+            showReview();
           } else if (remoteGroupId && remoteGroupId === doc.ignoreRemoteGroupId) {
             doc.ignoreRemoteGroupId = null;
           } else if (doc.review) {
-            const multi = reviewIsMulti(doc.review);
-            showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处' + (multi ? '（共 ' + doc.review.groups.length + ' 组）' : '') + '，保存前请确认');
+            showReview();
           }
           if(doc.saveTimer){clearTimeout(doc.saveTimer);doc.saveTimer=null;}
           const reviewUndoPending = !!(doc.live && Array.isArray(doc.live.pendingReviewUndos) && doc.live.pendingReviewUndos.length);
@@ -9918,6 +9919,11 @@ const __test = {
         function showError(message) {
           showPhase("error", message);
         }
+        function showReview(detail) {
+          const count = doc.review.count;
+          const groups = doc.review.groups.length;
+          showPhase("review", detail || (count + " 处" + (groups > 1 ? "（共 " + groups + " 组）" : "") + " · Ctrl+S 保存当前正文"));
+        }
         function showNotice(message) {
           if (!alive()) return;
           // B1b: non-status feedback is a rail notice; it must never replace
@@ -9991,8 +9997,7 @@ const __test = {
             doc.reviewDiff = null;
             doc.reviewDiffMeta = null;
             setUi((prev) => ({ ...prev, reviewDiff: null }));
-            const multi = reviewIsMulti(doc.review);
-            showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处' + (multi ? '（共 ' + doc.review.groups.length + ' 组）' : '') + '，保存前请确认');
+            showReview();
             return true;
           }
           doc.review = null;
@@ -10014,7 +10019,7 @@ const __test = {
             }
             if (typeof doc.lastVersion !== "string" || !doc.lastVersion) return;
             const raw = JSON.stringify({
-              v: 2,
+              v: doc.review.savedForLater ? 3 : 2,
               pathKey: reviewPathKey(doc.absPath),
               baseVersion: doc.lastVersion,
               groups: doc.review.groups.slice(0, 20),
@@ -10026,9 +10031,8 @@ const __test = {
           } catch (e) { /* 无存储/配额满：review 仍在内存中 */ }
         }
         function showStoredReview(record) {
-          doc.review = { groups: record.groups.slice(), count: record.count };
-          const multi = reviewIsMulti(doc.review);
-          showPhase("review", "AI 修改了 " + record.count + " 处" + (multi ? "（共 " + record.groups.length + " 组）" : "") + "，保存前请确认");
+          doc.review = { groups: record.groups.slice(), count: record.count, savedForLater: record.v === 3 };
+          showReview();
         }
         function finishCleanReviewProbe() {
           if (finishPendingSlotCheck()) return;
@@ -10227,7 +10231,9 @@ const __test = {
         async function runSave(options) {
           const manual = !!(options && options.manual);
           if (doc.dead) return;
-          if (reviewSuppressesSave(doc)) return;
+          const reviewAtStart = doc.review;
+          const reviewBlocksWrite = () => doc.pendingReview || doc.review !== reviewAtStart || (!manual && doc.review);
+          if (reviewBlocksWrite()) return;
           if (doc.missing) {
             stopSaveTimer();
             if (manual) post("toast", "磁盘上的文件已不存在；草稿未写盘，请先重试或复制内容");
@@ -10310,7 +10316,7 @@ const __test = {
                 }
               }
               const pulled = await pullText();
-              if (!alive() || reviewSuppressesSave(doc)) return;
+              if (!alive() || reviewBlocksWrite()) return;
               if (pulled.stale) {
                 showError("保存暂停：编辑器未在 " + PULL_TIMEOUT_MS + "ms 内返回全文（未写入磁盘，可继续编辑后重试）");
                 if (manualThisRun) post("toast", "保存暂停：编辑器未返回全文，未写入磁盘");
@@ -10327,6 +10333,10 @@ const __test = {
               if (!alive()) return;
               if (result.ok === true) {
                 doc.lastVersion = result.value.version;
+                if (reviewAtStart && doc.review === reviewAtStart && reviewRecordOwned(doc.reviewRecord)) {
+                  doc.review.savedForLater = true;
+                  persistReviewState();
+                }
                 if (typeof result.value.diskRevisionSha === "string" && /^[0-9a-f]{64}$/i.test(result.value.diskRevisionSha))
                   doc.baseSha256 = result.value.diskRevisionSha.toLowerCase();
                 doc.resolvedDisk = null;
@@ -10362,8 +10372,9 @@ const __test = {
                 doc.liveStaleRounds = 0;      // 保存成功 = 预算清零（下一轮竞争重新计数）
                 doc.liveStaleBlocked = false;
                 saveStatus.update(doc.dirty, !doc.dirty);
-                showPhase(doc.dirty ? "dirty" : "ready", doc.dirty ? "编辑中…（上一轮已保存，继续保存新改动）" : "已保存");
-                if (manualThisRun && doc.dirty) post("toast", "已保存；还有新改动，继续保存中…");
+                if (doc.review) showReview();
+                else showPhase(doc.dirty ? "dirty" : "ready", doc.dirty ? "编辑中…（上一轮已保存，继续保存新改动）" : "已保存");
+                if (manualThisRun && doc.dirty) post("toast", doc.review ? "已保存；还有新改动可按 Ctrl+S 保存" : "已保存；还有新改动，继续保存中…");
                 // 保存飞行期间可能被外部改过：落盘后 stat 对账（live 会话交给房间刷新，干净非 live 才静默重载）。
                 try {
                   const stat = await api("stat", { path: doc.absPath });
@@ -10399,6 +10410,13 @@ const __test = {
                 doc.liveStaleRounds = decision.rounds;
                 if (decision.action === "retry-immediate") continue;
                 post("live-refresh", { protocol: 2, docToken: doc.token });   // 促 facade 立即消费对端增量
+                if (decision.action === "retry-delayed" && manual && reviewAtStart) {
+                  showReview("正在等待其他窗口同步，随后保存当前正文");
+                  await new Promise(resolve => setTimeout(resolve, decision.delayMs));
+                  if (!alive() || reviewBlocksWrite() || doc.conflict || doc.missing || doc.readonly ||
+                      doc.pendingApply || doc.applyUnknown || doc.composing || !doc.live) return;
+                  continue;
+                }
                 if (decision.action === "retry-delayed") {
                   if (decision.rounds >= 2) showNotice("共享房间正在同步对端编辑，稍后自动重试（正文已保留）");
                   if (manualThisRun && decision.rounds >= 2) post("toast", "正在同步对端编辑，稍后自动重试保存");
@@ -10408,6 +10426,7 @@ const __test = {
                 // stopped：有界预算耗尽，停止自动写请求（不无界后台唤醒），保草稿与 epoch，
                 // 等用户显式动作（Ctrl+S → manualSave 重置预算）或输入触发新一轮。
                 doc.liveStaleBlocked = true;
+                if (doc.review) showReview("其他窗口仍在编辑，请稍后按 Ctrl+S 保存");
                 showNotice("保存暂停：对端持续编辑中；正文已保留，按 Ctrl+S 手动保存或稍后继续编辑");
                 if (manualThisRun) post("toast", "对端持续编辑中，请按 Ctrl+S 手动保存");
                 return;
@@ -10488,13 +10507,17 @@ const __test = {
          */
         function manualSave(content) {
           if (doc.dead) return;
+          if (doc.reviewUndoBusy) {
+            doc.saveAfterReviewUndo = true;
+            showNotice("正在撤销，完成后将保存当前正文");
+            return;
+          }
           if (doc.pendingReview) {
             if (doc.dirty) finishPendingSlotCheck();
             void checkLegacyReview(doc.pendingReview);
             post("toast", "旧审阅尚待核对，当前内容保留在编辑器中");
             return;
           }
-          if (reviewSuppressesSave(doc)) { post("toast", "存在 AI 修改待确认，请先点「保留并保存」或「撤销本次」"); return; }
           if(doc.untitled){void runSave({manual:true});return;}
           if (doc.recovery && doc.phase === 'recovery') { post("toast", "存在未保存的恢复内容，请先点「恢复」或「丢弃」"); return; }
           doc.liveStaleBlocked = false;   // 显式保存 = 重置 STALE 退避预算（只此显式入口重置）
@@ -10913,7 +10936,7 @@ const __test = {
               doc.externalStale = false;
               doc.staleNotified = false;
               if (doc.phase === "conflict") {
-                if (doc.review) showPhase("review", "AI 修改了 " + doc.review.count + " 处，保存前请确认");
+                if (doc.review) showReview();
                 else showPhase(doc.dirty ? "dirty" : "ready", "");
               }
               return null;
@@ -11000,7 +11023,7 @@ const __test = {
               doc.baseSha256 = opened.value.diskRevisionSha.toLowerCase();
             doc.externalStale = false;
             doc.conflict = false;
-            if (doc.review) showPhase("review", "AI 修改了 " + doc.review.count + " 处，保存前请确认");
+            if (doc.review) showReview();
             else if (doc.phase === "conflict") showPhase(doc.dirty ? "dirty" : "ready", "");
             return;
           }
@@ -11083,7 +11106,7 @@ const __test = {
             doc.composing ||
             doc.pendingApply ||
             doc.applyUnknown ||
-            reviewSuppressesSave(doc) ||
+            doc.pendingReview ||
             (doc.recovery && doc.phase === "recovery")
           ) {
             post("toast", "输入或同步尚未结束，结束后请再次显式保存");
@@ -11888,8 +11911,7 @@ const __test = {
                   releasedLastGroup = relatedUndos.length > 0 && !relatedUndos.some((entry) => entry.undoOf.some((id) => reviewGroups.includes(id) || pendingGroups.includes(id)));
                   if (releasedLastGroup && doc.saveTimer) { clearTimeout(doc.saveTimer); doc.saveTimer = null; }
                   if (reviewGroups.length) {
-                    const multi = reviewIsMulti(doc.review);
-                    showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处' + (multi ? '（共 ' + reviewGroups.length + ' 组）' : '') + '，保存前请确认');
+                    showReview();
                   } else if (releasedLastGroup) {
                     if (doc.dirty) {
                       showPhase('dirty', doc.composing ? '输入中…' : '编辑中…');
@@ -12160,7 +12182,7 @@ const __test = {
             closeConflictPanel();
             doc.conflict = false;
             doc.externalStale = false;
-            if (doc.review) showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处，保存前请确认');
+            if (doc.review) showReview();
             else if (doc.dirty) showPhase('dirty', '冲突已消失；当前编辑内容已保留');
             else { showPhase('loading', ''); void loadFromDisk({ silent: true, reason: 'conflict-gone' }); }
             return;
@@ -12216,17 +12238,14 @@ const __test = {
               doc.staleNotified = false;
               doc.liveStaleRounds = 0;
               doc.liveStaleBlocked = false;
-              // A pending AI review must stay visible: manualSaveGate suppresses
-              // saving while review exists, so phase=dirty here would hide the
-              // 保留并保存/撤销本次 buttons and create a dead end.
+              // Keep the review controls available alongside the current draft.
               if (doc.review) persistReviewState();
             }
             doc.conflict = false;
             doc.externalStale = false;
             stopSaveTimer();
             if (doc.review) {
-              const multi = reviewIsMulti(doc.review);
-              showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处' + (multi ? '（共 ' + doc.review.groups.length + ' 组）' : '') + '，保存前请确认');
+              showReview();
             } else {
               showPhase(doc.dirty ? 'dirty' : 'ready', value.resolved === true ? '已保留我的版本；保存时会覆盖磁盘' : '冲突已解决（正文未改变）');
             }
@@ -12257,8 +12276,7 @@ const __test = {
           stopSaveTimer();
           closeConflictPanel();
           if (doc.review) {
-            const multi = reviewIsMulti(doc.review);
-            showPhase('review', 'AI 修改了 ' + doc.review.count + ' 处' + (multi ? '（共 ' + doc.review.groups.length + ' 组）' : '') + '，保存前请确认');
+            showReview();
           } else {
             showPhase('dirty', '冲突已解决；当前内容尚未保存');
           }
@@ -12358,7 +12376,7 @@ const __test = {
           },
           reviewUndo: () => {
             const review = doc.review;
-            if (!review || !doc.absPath || !reviewStillOwned()) return;
+            if (!review || !doc.absPath || doc.reviewUndoBusy || !reviewStillOwned()) return;
             if (doc.pendingApply || doc.applyUnknown || doc.saving) { showNotice('编辑器同步或保存进行中，暂时不能撤销；请稍后再试'); return; }
             const groupIds = Array.isArray(review.groups) ? review.groups.slice() : [];
             if (!groupIds.length) return;
@@ -12366,14 +12384,32 @@ const __test = {
             const epoch = doc.mirror && doc.mirror.session ? doc.mirror.session.epoch : null;
             const ownsReview = () => alive() && !doc.flushed && doc.absPath === path && doc.token === docToken
               && (epoch == null || (doc.mirror && doc.mirror.session && doc.mirror.session.epoch === epoch));
-            void api('documents.undoGroups', { path, groupIds }).then((result) => {
+            doc.reviewUndoBusy = true;
+            void (async () => {
+              if (doc.live) {
+                const flushed = await flushLive();
+                if (!ownsReview() || doc.review !== review) return;
+                if (!flushed.ok || !flushed.result) {
+                  showNotice('手动编辑尚未同步，请稍后重试撤销');
+                  return;
+                }
+              }
+              const result = await api('documents.undoGroups', { path, groupIds,
+                ...(review.savedForLater ? {requireRecordedHistory: true} : {}) });
               if (!ownsReview()) return;
               if (!result || result.ok !== true) {
-                showNotice(undoFailureNotice(result && result.error));
+                const message = result?.error?.reason === 'intervening-overlap'
+                  ? '这段已有手动修改。可按 Ctrl+S 保存当前正文，或查看差异后手动取舍。'
+                  : undoFailureNotice(result && result.error);
+                if (doc.review) showReview(message);
+                showNotice(message);
                 return;
               }
               doc.ignoreRemoteGroupId = result.value?.groupId || null;
               finalizeUndoGroups(groupIds, doc.ignoreRemoteGroupId);
+              // A queued save must flush the inverse even if its receipt arrived
+              // before the renderer which was clean at the start of this undo.
+              if (result.value?.changed !== false && result.value?.source === 'buffer') doc.dirty = true;
               const message = undoResultNotice(result.value, groupIds.length);
               const pending = Array.isArray(result.value?.undoMarkPending) ? result.value.undoMarkPending.length : 0;
               if (result.value?.reopenedConflict === true) {
@@ -12390,10 +12426,18 @@ const __test = {
                 showPhase(doc.dirty ? 'dirty' : 'ready', message);
                 showNotice(message);
               }
-            }).catch((error) => { if (ownsReview()) showNotice('撤销请求未完成：' + String(error && error.message ? error.message : error) + '；请先重读正文确认内容后再操作'); });
+            })().catch((error) => { if (ownsReview()) showNotice('撤销请求未完成：' + String(error && error.message ? error.message : error)); })
+              .finally(() => {
+                doc.reviewUndoBusy = false;
+                if (doc.saveAfterReviewUndo && ownsReview()) {
+                  doc.saveAfterReviewUndo = false;
+                  manualSave();
+                }
+              });
           },
           reviewKeep: () => {
-            if (!doc.review || !reviewStillOwned()) return;
+            if (!doc.review || doc.reviewUndoBusy || !reviewStillOwned()) return;
+            const alreadySaved = doc.review.savedForLater && !doc.dirty;
             doc.review = null;
             clearPersistedReview();
             doc.reviewDiff = null;
@@ -12403,8 +12447,9 @@ const __test = {
             // changes. Do not rely on a possibly-cleared dirty bit: mark it so
             // the explicit keep action always reaches runSave instead of
             // being treated as a clean no-op.
-            doc.dirty = true;
             setUi((prev) => ({ ...prev, reviewDiff: null, railOpen: false }));
+            if (alreadySaved) { showPhase('ready', '已完成审阅'); return; }
+            doc.dirty = true;
             showPhase('dirty', '已保留 AI 修改，正在保存');
             scheduleSave(0);
           },
@@ -12758,10 +12803,10 @@ const __test = {
           actions.push({label:"跳过旧审阅", run:() => st.actions.skipLegacyReview?.()});
         }
       } else if (ui.phase === "review") {
-        primaryText = "AI 修改待确认：" + ui.detail;
+        primaryText = "AI 修改待审阅 · " + ui.detail;
         primaryTone = "warn";
         actions.push({ label: "撤销本次", icon: "↶", run: () => st.actions.reviewUndo && st.actions.reviewUndo() });
-        actions.push({ label: "保留并保存", icon: "✓", run: () => st.actions.reviewKeep && st.actions.reviewKeep() });
+        actions.push({ label: doc?.review?.savedForLater && !doc.dirty ? "完成审阅" : "保留并保存", icon: "✓", run: () => st.actions.reviewKeep && st.actions.reviewKeep() });
         actions.push({ label: "查看差异", icon: "≠", run: () => st.actions.reviewDiff && st.actions.reviewDiff() });
       } else if (ui.phase === "recovery" && ui.recovery) {
         primaryText = "↺ 检测到上次关闭时未保存的内容（" + new Date(ui.recovery.ts || Date.now()).toLocaleString() + "）";

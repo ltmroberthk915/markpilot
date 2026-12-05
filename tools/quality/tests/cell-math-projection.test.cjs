@@ -428,8 +428,8 @@ test('单元格复制/剪切处理器：copy 与 cut 走同一个入口，且必
   has(scope, 'cellPlainSelection(div, range)');
   has(scope, 'cellPlainWriteClipboard(event.clipboardData, slice.text)');
   lacks(scope, 'cloneContents', 'cloneContents clones atoms as elements => KaTeX glyphs leak');
-  // 纯文字选区让位给浏览器（原有行为不变）。
-  has(scope, 'if (!cellSelectionTouchesAtom(div, range)) return;');
+  // 纯文字走浏览器；视觉换行与公式都需要从原 Markdown 恢复剪贴板文字。
+  has(scope, "if (!cellSelectionTouchesAtom(div, range) && !range.toString().includes('\\n')) return;");
 });
 
 test('剪切：先写剪贴板，写成功才删；只删与复制同一段源码', async () => {

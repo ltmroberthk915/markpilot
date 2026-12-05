@@ -115,15 +115,15 @@ test('the fragment renderer emits clickable source-line anchors only on request'
     return text.slice(a, b);
   };
   const load = name => import(local(name));
-  const [md, table, inf, foot, pub] = await Promise.all([
+  const [md, table, inf, foot, pub, fm] = await Promise.all([
     load('markdown-context.js'), load('tables.js'), load('inline-format.js'),
-    load('footnote-export.js'), load('public-markdown.js'),
+    load('footnote-export.js'), load('public-markdown.js'), load('frontmatter.js'),
   ]);
   const helper = new Function(cut(infSource(), 'function singleLineDisplayTex(', 'const inlineParser') + ';return singleLineDisplayTex;')();
-  const keys = ['scanFenceLines', 'tableLead', 'quoteLead', 'isSeparatorBody', 'codeBody', 'hasUnescapedDollar',
+  const keys = ['sourceFrontMatter', 'scanFenceLines', 'tableLead', 'quoteLead', 'isSeparatorBody', 'codeBody', 'hasUnescapedDollar',
     'singleLineDisplayTex', 'CHUNK_CHARS', 'MATH_TEX_MAX', 'inlineMd', 'isHrLine', 'esc',
     'activeFootnotes', 'footnoteExportPlan', 'publicMarkdown'];
-  const ctx = { ...md, ...table, ...inf, singleLineDisplayTex: helper, CHUNK_CHARS: 65536, MATH_TEX_MAX: 32768,
+  const ctx = { ...fm, ...md, ...table, ...inf, singleLineDisplayTex: helper, CHUNK_CHARS: 65536, MATH_TEX_MAX: 32768,
     activeFootnotes: { plan: null }, footnoteExportPlan: foot.footnoteExportPlan, publicMarkdown: pub.publicMarkdown,
     inlineMd: s => inf.renderInline(s, { math: t => '<i>' + t + '</i>' }),
     isHrLine: s => /^---$/.test(s), esc: s => s.replaceAll('<', '&lt;') };

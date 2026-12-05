@@ -52,9 +52,10 @@
       const engine = engineOf();
       if (!engine || typeof engine.onReadingPositionChange !== 'function') return false;
       if (unsubscribe) return true;
+      const token = sequence;
       try {
         unsubscribe = engine.onReadingPositionChange(payload => {
-          if (state.phase !== 'armed') return;
+          if (sequence !== token || state.phase === 'idle') return;
           if (!payload || !payload.anchor) return;
           state.anchor = payload.anchor;
           queueSave(payload.anchor, payload.reason || 'scroll', payload.seq || 0, payload.at || 0);
@@ -84,12 +85,14 @@
 
     function startHeartbeat() {
       if (typeof touch !== 'function' || heartbeatTimer !== null) return;
+      const token = sequence;
       heartbeatTimer = setTimer(function beat() {
+        if (token !== sequence) return;
         heartbeatTimer = null;
         if (state.phase === 'idle' || !state.path) return;
         const at = { path: state.path, documentId: state.documentId };
-        Promise.resolve().then(() => touch(at)).catch(error => report(error)).finally(() => {
-          if (state.phase !== 'idle' && state.path) {
+        Promise.resolve().then(() => token === sequence && touch(at)).catch(error => report(error)).finally(() => {
+          if (token === sequence && state.phase !== 'idle' && state.path) {
             state.heartbeat += 1;
             heartbeatTimer = setTimer(beat, 20000);
           }
@@ -97,11 +100,16 @@
       }, 20000);
     }
 
+    function nextSaveSeq(engineSeq) {
+      saveSeq = Math.max(saveSeq + 1, Number.isSafeInteger(engineSeq) ? engineSeq : 0);
+      return saveSeq;
+    }
+
     function queueSave(anchor, reason, engineSeq, sampleAt) {
       if (!state.path || state.phase === 'idle') return;
       const payload = {
         path: state.path, documentId: state.documentId, anchor,
-        seq: Math.max(++saveSeq, Number.isSafeInteger(engineSeq) ? engineSeq : 0),
+        seq: nextSaveSeq(engineSeq),
         sampleAt: Number.isFinite(sampleAt) && sampleAt > 0 ? sampleAt : now(),
         reason,
       };
@@ -111,9 +119,11 @@
 
     function sendSave(payload) {
       if (typeof save !== 'function') return;
+      const token = sequence;
       saveFlight = Promise.resolve()
-        .then(() => save(payload))
+        .then(() => token === sequence ? save(payload) : null)
         .then(result => {
+          if (token !== sequence) return result;
           if (result && result.ok === false && result.error) report(result.error);
           if (result && result.value && result.value.stored === false && result.value.reason === 'plugin-active')
             state.pluginActive = true;
@@ -129,23 +139,30 @@
         });
     }
 
-    function applyAnchor(anchor) {
+    function applyAnchor(anchor, token) {
       const engine = engineOf();
-      if (!engine || typeof engine.applyReadingPosition !== 'function') return Promise.resolve({ ok: false, reason: 'engine-unavailable' });
+      const stale = () => ({ ok: false, reason: 'stale' });
+      if (!engine || typeof engine.applyReadingPosition !== 'function') {
+        if (token === sequence) state.phase = 'armed';
+        return Promise.resolve({ ok: false, reason: 'engine-unavailable' });
+      }
       return Promise.resolve()
-        .then(() => engine.applyReadingPosition(anchor))
+        .then(() => token === sequence ? engine.applyReadingPosition(anchor) : stale())
         .then(result => {
+          if (token !== sequence) return stale();
+          state.phase = 'armed';
           if (result && result.ok === true) {
             state.anchor = result.anchor || anchor;
-            state.phase = 'armed';
-            armEngine();
             return result;
           }
-          state.phase = 'armed';
-          armEngine();
           return result || { ok: false, reason: 'restore-rejected' };
         })
-        .catch(error => { report(error); state.phase = 'armed'; armEngine(); return { ok: false, reason: 'restore-error' }; });
+        .catch(error => {
+          if (token !== sequence) return stale();
+          report(error);
+          state.phase = 'armed';
+          return { ok: false, reason: 'restore-error' };
+        });
     }
 
     /**
@@ -157,6 +174,7 @@
       const token = sequence;
       stopTimers();
       unbindEngine();
+      saveQueued = null;
       state = { ...emptyState(), path: path || null, documentId: documentId || null };
       if (!path) return Promise.resolve({ ok: true, idle: true });
       bindEngine();
@@ -165,21 +183,19 @@
       if (!restore) { state.phase = 'armed'; return Promise.resolve({ ok: true, restored: false }); }
       state.phase = 'loading';
       return Promise.resolve()
-        .then(() => (typeof load === 'function' ? load({ path, documentId }) : null))
+        .then(() => (token === sequence && typeof load === 'function' ? load({ path, documentId }) : null))
         .then(result => {
           if (token !== sequence || state.phase === 'idle') return { ok: false, reason: 'stale' };
           state.loadResult = result || null;
           state.pluginActive = !!(result && result.pluginActive);
-          if (result && result.anchor) return applyAnchor(result.anchor);
+          if (result && result.anchor) return applyAnchor(result.anchor, token);
           state.phase = 'armed';
-          armEngine();
           return { ok: true, restored: false };
         })
         .catch(error => {
-          report(error);
           if (token !== sequence) return { ok: false, reason: 'stale' };
+          report(error);
           state.phase = 'armed';
-          armEngine();
           return { ok: false, error: String(error && error.message || error) };
         });
     }
@@ -189,7 +205,7 @@
       if (!anchor || state.phase === 'idle') return Promise.resolve({ ok: false, reason: 'idle' });
       if (state.phase !== 'armed') return Promise.resolve({ ok: false, reason: 'not-armed' });
       state.phase = 'loading';
-      return applyAnchor(anchor);
+      return applyAnchor(anchor, sequence);
     }
 
     /** Final capture for normal close; `sync` uses the host's sendSync path. */
@@ -203,10 +219,14 @@
       const anchor = captured && captured.anchor ? captured.anchor : captured;
       if (!anchor || !state.path) return null;
       const payload = { path: state.path, documentId: state.documentId, anchor,
-        seq: ++saveSeq, sampleAt: (captured && captured.at) || now(), reason };
+        seq: nextSaveSeq(captured && captured.seq), sampleAt: (captured && captured.at) || now(), reason };
       try {
         if (sync && typeof flush === 'function') return flush(payload);
-        if (typeof save === 'function') { sendSave(payload); return payload; }
+        if (typeof save === 'function') {
+          if (saveFlight) saveQueued = payload;
+          else sendSave(payload);
+          return payload;
+        }
       } catch (error) { report(error); }
       return payload;
     }
@@ -226,6 +246,7 @@
       unbindEngine();
       if (doRelease) releaseSession();
       sequence += 1;
+      saveQueued = null;
       state = emptyState();
     }
 

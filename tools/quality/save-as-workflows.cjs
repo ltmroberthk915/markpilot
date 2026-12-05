@@ -40,7 +40,10 @@ async function main(){
     await keep.click();await waitUntil(()=>fs.readFileSync(file,'utf8')===BASE+'LOCAL LATER','actual recovery action saves correct original');
     assert.equal(fs.readFileSync(older,'utf8'),'FOREIGN');assert.equal(fs.readFileSync(newer,'utf8'),'FOREIGN');
    }else if(plan.control){
-    await p.locator('.mp-tb-item[data-mp-id="more"]').click({delay:65});await p.locator('.mp-pop').getByText('设置',{exact:true}).click({delay:65});await p.locator('[data-settings-tab="layout"]').click({delay:65});const control=p.locator('.mp-dlg input.mp-rng[data-p]').first();await control.click({delay:65});await p.keyboard.press('ArrowRight');const value=await control.inputValue();
+    await p.locator('.mp-tb-item[data-mp-id="more"]').click({delay:65});
+    await p.getByRole('menuitem',{name:/^编辑器设置/}).click({delay:65});
+    await p.locator('[data-settings-tab="layout"]').click({delay:65});
+    const control=p.locator('.mp-dlg input.mp-rng[data-p]').first();await control.click({delay:65});await p.keyboard.press('ArrowRight');const value=await control.inputValue();
     await waitUntil(async()=>{const s=await read();return s.host.filePath===older},'save with current native owner');const saved=await capture('02-native-owner-kept');assert.equal(fs.readFileSync(older,'utf8'),BASE);assert(await control.evaluate(el=>document.hasFocus()&&document.activeElement===el));assert.equal(await control.inputValue(),value);await p.keyboard.press('ArrowLeft');assert.equal((await read()).text,BASE);
    }else if(plan.input){
     await p.keyboard.insertText('R');await waitUntil(()=>fs.existsSync(older)&&fs.readFileSync(older,'utf8')===BASE+'R','accepted current operation saves newer source');const saved=await capture('02-new-input-saved');assert(saved.focus);assert.equal(saved.text,BASE+'R');assert.equal(saved.host.filePath,older);assert.equal(saved.selection.head,BASE.length+1);
