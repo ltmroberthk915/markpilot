@@ -89,15 +89,30 @@ test('long-line EOF, start-of-document insertion, composition points and coincid
     }
 });
 
-test('selection, read-only setting, deletions and multi-change transactions keep the full comparator', () => {
+test('selection, read-only setting and multi-change transactions keep the full comparator', () => {
     const empty = ChangeSet.empty(length);
-    for (const diff of [empty, ChangeSet.of({from: 5, to: 10}, length),
+    for (const diff of [empty,
         ChangeSet.of([{from: 5, insert:'a'}, {from: 29, insert:'z'}], length)]) {
         const result = verify([common], [common.map(diff)], diff);
         assert.equal(result.windows, null);
     }
     const diff = ChangeSet.of({from: 18, insert:'x'}, length);
     assert.equal(verify([common], [common.map(diff), Decoration.none], diff).windows, null);
+});
+
+test('single splices preserve the complete height comparator across replaced points and document ends', () => {
+    for (const [from, to, insert] of [
+        [0, 18, ''], [1, 1500, 'xy'], [at - 40, at, ''], [at, at + 40, 'two'],
+        [at, at + 3, 'new'], [length - 44, length, ''], [length - 15, length, 'end'],
+    ]) {
+        const diff = ChangeSet.of({from, to, insert}, length);
+        const old = set([point(from, 'start'), point(to, 'end'), box(from, to, 'old'),
+            box(Math.max(0, from - 2), Math.min(length, to + 3), 'outer')]);
+        const next = set([point(from, 'new-start'), point(from + insert.length, 'new-end')]);
+        const compared = verify([common, old], [common.map(diff), next], diff);
+        assert.ok(compared.windows, 'local splice must retain certified distant chunks');
+        verify([old, common], [next, common.map(diff)], diff);
+    }
 });
 
 test('an identical zero-width chunk reused at a different precedence rank preserves comparison order', () => {
@@ -122,14 +137,15 @@ test('differential edits with overlapping block replacements produce the same he
     const random = max => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % max; };
     let optimized = 0;
     for (let trial = 0; trial < 42; trial++) {
-        const pos = random(length), diff = ChangeSet.of({from: pos, insert:'xx'}, length);
+        const pos = random(length), to = Math.min(length, pos + (trial % 3 ? random(2600) : 0));
+        const diff = ChangeSet.of({from: pos, to, insert: trial % 3 === 1 ? '' : 'xx'}, length);
         const a = [], b = [];
         for(let i = 0; i < 36; i++) {
             const start = random(length-800), extent = random(600), other = Math.min(length, start+extent);
             const mode = random(7);
             a.push(extent ? box(start, other, i) : point(start, i));
             if (mode === 1) continue;
-            const from = diff.mapPos(start, 1), to = Math.min(length+2, diff.mapPos(other, -1)+(mode===0?15:0));
+            const from = diff.mapPos(start, 1), to = Math.min(diff.newLength, diff.mapPos(other, -1)+(mode===0?15:0));
             b.push(to>from ? box(from, to, i, mode===2?from+1:start) : point(from, i));
         }
         const old = [common, set(a)], next = [common.map(diff), set(b)];

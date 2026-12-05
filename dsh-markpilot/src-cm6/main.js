@@ -7377,7 +7377,7 @@ function markInHeadingSpan(spans, from, to) {
 
 const quotePrefixDecorations = [1, 2, 3].map(depth => Decoration.replace({ widget: new QuoteMarkWidget(depth) }));
 const hiddenInlineDelimiter = Decoration.replace({});
-function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)) {
+function inlineMarkRanges(state, marks) {
   const out = [];
   const tables = state.field(tableDataField, false) || [];
   const inTable = (pos) => tables.some((t) => pos >= t.from && pos <= t.to);   // 表格行走块级 widget，行内装饰必须让位
@@ -7463,7 +7463,18 @@ function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)
     }
     for (const [a, b] of mark.hides) out.push(hiddenInlineDelimiter.range(a, b));
   }
-  return Decoration.set(out, true);
+  return out;
+}
+
+function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)) {
+  return Decoration.set(inlineMarkRanges(state, marks), true);
+}
+
+function replaceInlineDecorationBand(value, state, from, to, marks) {
+  // Use the same source order as the full projection (including overlapping
+  // decorations with equal starts), and let RangeSet keep unaffected chunks.
+  return value.update({ filterFrom: from, filterTo: to, filter: () => false,
+    add: inlineMarkRanges(state, marks), sort: true });
 }
 
 const inlineMarkDependencies = [lineStylesField, inlineMarksField, tableDataField, tableSourceRangeField,
@@ -7483,21 +7494,45 @@ function patchInlineMarkDecorations(value, tr, marks) {
   for (const id of nextIndex.invalidated) {
     if ((nextIndex.byId.get(id) || oldIndex.byId.get(id))?.kind !== 'math') return null;
   }
-  // Underlines encode source coordinates in a DOM attribute and images retain
-  // their source region. Moving either requires publishing a new decoration.
+  // Underlines contain absolute DOM attributes and image widgets retain their
+  // region. Refresh their lines with the same projector used for the edited line.
   const currentLine = [];
+  let prefixFrom = Infinity, prefixTo = -1, suffixFrom = Infinity, suffixTo = -1;
   for (const mark of marks) {
-    if (mark.to < plan.after.from) continue;
-    if (mark.from > plan.after.to) {
-      if (mark.uOnly || mark.image) return null;
+    if (mark.to < plan.after.from) {
+      if (mark.image) {
+        prefixFrom = Math.min(prefixFrom, mark.from);
+        prefixTo = Math.max(prefixTo, mark.to);
+      }
+    } else if (mark.from > plan.after.to) {
+      if (mark.uOnly || mark.image) {
+        suffixFrom = Math.min(suffixFrom, mark.from);
+        suffixTo = Math.max(suffixTo, mark.to);
+      }
     } else {
       if (mark.from < plan.after.from || mark.to > plan.after.to) return null;
       currentLine.push(mark);
     }
   }
-  const additions = buildInlineMarkDecorations(after, currentLine), add = [];
-  additions.between(plan.after.from, plan.after.to, (from, to, deco) => add.push(deco.range(from, to)));
-  return value.map(tr.changes).update({ filterFrom: plan.after.from, filterTo: plan.after.to, filter: () => false, add, sort: true });
+  let mapped = value.map(tr.changes);
+  if (suffixTo !== -1) {
+    // The former full rebuild refreshed even unmoved images with the current
+    // region object. Keep that binding. Rebuild entire lines to preserve the
+    // original order of nested ranges with equal starts. Each side of the edit
+    // needs at most one RangeSet update, regardless of the number of pictures.
+    for (const [start, end] of [[prefixFrom, prefixTo], [suffixFrom, suffixTo]]) {
+      if (end < 0) continue;
+      const from = after.doc.lineAt(start).from, to = after.doc.lineAt(end).to;
+      const band = [];
+      for (const mark of marks) {
+        if (mark.to < from || mark.from > to) continue;
+        if (mark.from < from || mark.to > to) return null;
+        band.push(mark);
+      }
+      mapped = replaceInlineDecorationBand(mapped, after, from, to, band);
+    }
+  }
+  return replaceInlineDecorationBand(mapped, after, plan.after.from, plan.after.to, currentLine);
 }
 
 const inlineMarkDecorations = StateField.define({

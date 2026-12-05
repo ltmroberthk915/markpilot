@@ -6134,17 +6134,18 @@ class NodeBuilder {
 function heightComparisonWindows(before, after, changes) {
     if (changes.empty || before.length !== after.length ||
         !before.some(set => set.maxPoint > 0 && set.chunk.length > 1)) return null;
-    let at = -1, inserted = 0, count = 0;
+    let at, oldEnd, newEnd, count = 0;
     changes.iterChangedRanges((a, b, c, d) => {
         count++;
-        if (a === b && a === c) { at = a; inserted = d - c; }
+        at = a; oldEnd = b; newEnd = d;
     });
-    if (count !== 1 || inserted <= 0) return null;
-    const length = changes.newLength;
-    const left = pos => pos <= at ? pos : pos + inserted;
-    const right = pos => pos < at ? pos : pos + inserted;
-    const beforePos = pos => pos <= at ? pos : Math.max(at, pos - inserted);
-    const dirty = [[at, at + inserted]];
+    if (count !== 1) return null;
+    const length = changes.newLength, shift = newEnd - oldEnd;
+    // Project the entire old replacement to a conservative interval. Positions
+    // outside the splice translate exactly, including after a pure deletion.
+    const left = pos => pos <= at ? pos : pos < oldEnd ? at : pos + shift;
+    const right = pos => pos < at ? pos : pos <= oldEnd ? newEnd : pos + shift;
+    const dirty = [[at, newEnd]];
     let sharedPoints = 0, inspected = 0;
     const pending = [];
     let skipped;
@@ -6180,7 +6181,7 @@ function heightComparisonWindows(before, after, changes) {
             // establish that both sides participated in the same way.
             if (comparable && prev.point === next.point &&
                 prev.startSide === next.startSide && prev.endSide === next.endSide &&
-                (t < at || f > at) && left(f) === nf && right(t) === nt &&
+                (t < at || f > oldEnd) && left(f) === nf && right(t) === nt &&
                 (prev === next || prev.constructor === next.constructor && prev.eq(next))) continue;
             if (prev.point) dirty.push([left(f), right(t)]);
             if (next.point) dirty.push([nf, nt]);
@@ -6213,7 +6214,7 @@ function heightComparisonWindows(before, after, changes) {
                 const newPos = j < b.chunk.length ? b.chunkPos[j] : Infinity;
                 const mapped = left(oldPos);
                 if (mapped === newPos && a.chunk[i] === b.chunk[j] &&
-                    (oldPos > at || oldPos + a.chunk[i].length < at)) {
+                    (oldPos > oldEnd || oldPos + a.chunk[i].length < at)) {
                     if (a.chunk[i].maxPoint > 0) sharedPoints += a.chunk[i].value.length;
                     i++; j++;
                 } else if (mapped === newPos && a.chunk[i].value.length === b.chunk[j].value.length) {
@@ -6253,9 +6254,12 @@ function heightComparisonWindows(before, after, changes) {
             const update = (from, to) => {
                 next = dir < 0 ? Math.min(next, from - 1) : Math.max(next, to + 1);
             };
-            const old = beforePos(pos);
+            // At a collapsed boundary every old point in the removed span can
+            // cover this cut. Search the entire preimage on the old side.
+            const oldFrom = pos < at ? pos : pos <= newEnd ? at : pos - shift;
+            const oldTo = pos < at ? pos : pos <= newEnd ? oldEnd : pos - shift;
             for (const set of before) if (set.maxPoint >= 0)
-                set.between(old, old, (f, t, value) => { if (value.point) update(left(f), right(t)); });
+                set.between(oldFrom, oldTo, (f, t, value) => { if (value.point) update(left(f), right(t)); });
             for (const set of after) if (set.maxPoint >= 0)
                 set.between(pos, pos, (f, t, value) => { if (value.point) update(f, t); });
             if (next === pos) return pos;
