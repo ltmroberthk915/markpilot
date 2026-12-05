@@ -20,6 +20,24 @@ function functions(scope,names){
  const code=names.map(name=>{const node=ast.body.find(n=>n.type==='FunctionDeclaration'&&n.id.name===name);assert(node,name);return source.slice(node.start,node.end);}).join('\n');
  return Function('scope','with(scope){'+code+';return {'+names.join(',')+'};}')(scope);
 }
+test('mapped table rows retain exact pointer ranges for whitespace, escaped separators and repeated line breaks', async () => {
+ const {pathToFileURL}=require('node:url');
+ const {tableLead}=await import(pathToFileURL(path.resolve(__dirname,'../../../dsh-markpilot/src-cm6/tables.js')).href);
+ const {tableBlockCellRanges,cellRangesOf}=functions({tableLead,tableRowSourceRanges:new WeakMap(),tableImeTailField:{}},['tableBlockCellRanges','cellRangesOf']);
+ const text='> | a\\|b  |  一<br><br>二 |  ';
+ const state=(offset,raw,tail=false)=>({field:()=>tail,doc:{lineAt:()=>({from:offset,to:offset+raw.length,text:raw})}});
+ const cells=['a\\|b','一<br><br>二'];
+ const block=(from,raw,payload=cells)=>({from,to:from+raw.length,cells:payload});
+ const first=tableBlockCellRanges(state(0,text),block(0,text));
+ assert.deepEqual(first,cellRangesOf({from:0,text}));
+ assert.equal(tableBlockCellRanges(state(0,text),block(0,text)),first);
+ const shifted=tableBlockCellRanges(state(17,text),block(17,text));
+ assert.deepEqual(shifted,cellRangesOf({from:17,text}));
+ assert.deepEqual(first,cellRangesOf({from:0,text}));
+ const rewritten=text.replace('  |',' |');
+ assert.deepEqual(tableBlockCellRanges(state(0,rewritten),block(0,rewritten,[...cells])),cellRangesOf({from:0,text:rewritten}));
+ assert.deepEqual(tableBlockCellRanges(state(4,rewritten+'新',true),block(4,rewritten)),cellRangesOf({from:4,text:rewritten}));
+});
 function getter(scope,className){
  const node=ast.body.find(n=>n.type==='ClassDeclaration'&&n.id.name===className),method=node.body.body.find(n=>n.kind==='get'&&n.key.name==='estimatedHeight');
  return Function('scope','with(scope){return function(){'+source.slice(method.value.body.start+1,method.value.body.end-1)+'};}')(scope);

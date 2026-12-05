@@ -84,7 +84,7 @@ export function createRawTreeCodec({ Tree, TreeBuffer, NodeProp }) {
 // The enclosing wrapper must use this only for ranges [0,input.length].
 // A full cached tree may extend beyond stopAt, as the public PartialParse
 // contract allows. Outer MixedParse decides which sublanguages to parse.
-export function createReadyPartial({ wire, nodeSet, codec, inputLength }) {
+export function createReadyPartial({ wire, nodeSet, codec, inputLength, preparedTree }) {
   let stoppedAt = null, tree = null, parsedPos = 0;
   return {
     get stoppedAt() { return stoppedAt; },
@@ -96,7 +96,7 @@ export function createReadyPartial({ wire, nodeSet, codec, inputLength }) {
     },
     advance() {
       if (!tree) {
-        tree = codec.decode(wire, nodeSet);
+        tree = preparedTree || codec.decode(wire, nodeSet);
         if (tree.length !== inputLength) throw new RangeError("Raw tree length does not match input");
         parsedPos = inputLength;
       }
@@ -110,13 +110,45 @@ export function createReadyPartial({ wire, nodeSet, codec, inputLength }) {
 // raw fragment is trustworthy: later fragments may lie beyond an earlier edit
 // whose Worker reply has not arrived yet. Never return its mutable Tree objects
 // directly, since the outer mixed-language parser attaches mounts to them.
-export function copyPendingPrefix({ fragments, changedFrom, inputLength, documentType, Tree, TreeBuffer }) {
-  const first = fragments[0];
-  const stop = first && first.from === 0 && first.offset === 0 && !first.openStart
+// Only the static Markdown code/HTML wrapper opts into reading an already
+// completed mixed tree. A cut through one of its hosts must re-run that parser.
+const nestedMarkdownHost = new Set(['CodeBlock', 'FencedCode', 'HTMLBlock', 'HTMLTag', 'CommentBlock']);
+export function pendingPrefixStop(first, changedFrom, inputLength) {
+  return first && first.from === 0 && first.offset === 0 && !first.openStart
     ? Math.max(0, Math.min(changedFrom, inputLength - 1, first.to)) : 0;
+}
+export function copyPendingPrefix({ fragments, changedFrom, inputLength, documentType, Tree, TreeBuffer,
+    publishedTree = null, publishedStop, mountedProp, viewport, ignoreMounts }) {
+  const first = fragments[0], stop = pendingPrefixStop(first, changedFrom, inputLength);
+  if (publishedStop != null && publishedStop !== stop) return null;
+  if (publishedTree) {
+    // A StreamLanguage may omit tokens beyond the current viewport or skip
+    // leading source when the viewport starts deep within a long fence.
+    if (viewport.to < stop) return null;
+    if (viewport.from > 0 && viewport.from <= stop) {
+      for (const side of [-1, 1]) {
+        const cursor = publishedTree.cursor(ignoreMounts);
+        cursor.moveTo(viewport.from, side);
+        do { if (nestedMarkdownHost.has(cursor.name) || cursor.tree?.prop(mountedProp)) return null; } while (cursor.parent());
+      }
+    }
+  }
+  // A prior pending result has already been clipped and mixed at this exact
+  // boundary on this raw snapshot; only the length of its empty suffix changes.
+  if (publishedStop != null)
+    return {stop, tree: new Tree(documentType, publishedTree.children, publishedTree.positions, inputLength)};
   const containers = new Set(['', 'Document', 'Paragraph', 'Blockquote', 'BulletList', 'OrderedList', 'ListItem',
     'Table', 'TableHeader', 'TableRow', 'TableCell', 'FencedCode', 'IndentedCode', 'CodeText', 'HTMLBlock']);
+  let safe = true;
   function copy(node, limit) {
+    // The final outer result is read-only. Whole children of that result can
+    // be retained, including fully completed mounts, without touching raw
+    // Worker trees or asking a new MixedParse to mutate shared children.
+    if (publishedTree && node.length <= limit) return node;
+    if (publishedTree && node instanceof Tree && (node.prop(mountedProp) || nestedMarkdownHost.has(node.type.name))) {
+      safe = false;
+      return null;
+    }
     const length = Math.min(node.length, limit);
     if (node instanceof TreeBuffer) {
       if (node.length <= limit) return new TreeBuffer(node.buffer.slice(), node.length, node.set);
@@ -128,6 +160,9 @@ export function copyPendingPrefix({ fragments, changedFrom, inputLength, documen
           if (to <= length) {
             const shift = target.length - i;
             for (let j = i; j < end; j += 4) target.push(source[j], source[j + 1], source[j + 2], source[j + 3] + shift);
+          } else if (publishedTree && nestedMarkdownHost.has(node.set.types[id].name)) {
+            safe = false;
+            return;
           } else if (containers.has(node.set.types[id].name)) {
             const at = target.length; target.push(id, from, length, 0);
             append(i + 4, end); target[at + 3] = target.length;
@@ -147,7 +182,8 @@ export function copyPendingPrefix({ fragments, changedFrom, inputLength, documen
     }
     return new Tree(node.type, children, positions, length, node.length <= limit ? node.propValues : []);
   }
-  const prefix = stop ? copy(first.tree, stop) : null;
+  const prefix = stop ? copy(publishedTree || first.tree, stop) : null;
+  if (!safe) return null;
   return { stop, tree: new Tree(documentType, prefix?.children || [], prefix?.positions || [], inputLength) };
 }
 

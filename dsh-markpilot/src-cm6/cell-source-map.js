@@ -1,4 +1,6 @@
-// The cell editor shows literal pipes; Markdown stores each as \|.
+import { inlineBreaks } from './inline-format.js';
+
+// The static renderer works in the Markdown coordinates after decoding pipes.
 // All offsets are UTF-16 boundaries, matching EditorState and DOM Range.
 export function mappedCellSource(source) {
   let text = '';
@@ -14,7 +16,25 @@ export function mappedCellSource(source) {
   return { text, offsets };
 }
 
-export function encodeCellText(text) { return text.replace(/\|/g, '\\|'); }
+// A hard break occupies one editable character. Its two boundaries still
+// surround the original tag, including its case, spaces and slash.
+export function mappedEditableCell(source, decoded = mappedCellSource(source)) {
+  const breaks = inlineBreaks(decoded.text);
+  if (!breaks.length) return decoded;
+  const offsets = [0], parts = [];
+  let start = 0;
+  for (const {from, to} of breaks) {
+    parts.push(decoded.text.slice(start, from), '\n');
+    for (let i = start + 1; i <= from; i++) offsets.push(decoded.offsets[i]);
+    offsets.push(decoded.offsets[to]);
+    start = to;
+  }
+  parts.push(decoded.text.slice(start));
+  for (let i = start + 1; i < decoded.offsets.length; i++) offsets.push(decoded.offsets[i]);
+  return {text: parts.join(''), offsets};
+}
+
+export function encodeCellText(text) { return text.replace(/\|/g, '\\|').replace(/\n/g, '<br>'); }
 
 export function cellSourceOffset(mapped, offset) {
   return mapped.offsets[Math.max(0, Math.min(mapped.text.length, Math.round(offset)))];
@@ -31,14 +51,33 @@ export function cellTextOffset(mapped, offset, assoc = 1) {
   return offsets[lo] === offset || assoc > 0 ? lo : Math.max(0, lo - 1);
 }
 
-export function cellTextChange(source, text) {
-  const next = encodeCellText(text);
-  if (next === source) return null;
+export function cellTextChange(source, text, mapped = mappedCellSource(source), caret) {
+  const old = mapped.text;
+  if (text === old) return null;
   let from = 0, suffix = 0;
-  while (from < source.length && from < next.length && source[from] === next[from]) from++;
-  while (suffix < source.length - from && suffix < next.length - from &&
-    source[source.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
-  return { from, to: source.length - suffix, insert: next.slice(from, next.length - suffix), source: next };
+  // Equal adjacent breaks can have different Markdown spellings. Preserve
+  // the suffix following the actual native edit before matching its prefix.
+  if (Number.isInteger(caret)) {
+    const afterCaret = Math.min(old.length, text.length - Math.max(0, caret));
+    while (suffix < afterCaret && old[old.length - 1 - suffix] === text[text.length - 1 - suffix]) suffix++;
+  }
+  while (from < old.length - suffix && from < text.length - suffix && old[from] === text[from]) from++;
+  while (suffix < old.length - from && suffix < text.length - from &&
+    old[old.length - 1 - suffix] === text[text.length - 1 - suffix]) suffix++;
+  const insert = encodeCellText(text.slice(from, text.length - suffix));
+  const to = mapped.offsets[old.length - suffix];
+  from = mapped.offsets[from];
+  return {from, to, insert, source: source.slice(0, from) + insert + source.slice(to)};
+}
+
+// The last character of a freshly typed tag may change how the whole tag is
+// displayed. Resolve the input selection before projecting the new Markdown.
+export function editedCellSourceOffset(mapped, text, change, offset) {
+  const left = cellTextOffset(mapped, change.from), right = cellTextOffset(mapped, change.to);
+  const end = right + text.length - mapped.text.length;
+  if (offset <= left) return cellSourceOffset(mapped, offset);
+  if (offset >= end) return cellSourceOffset(mapped, right + offset - end) + change.insert.length - (change.to - change.from);
+  return change.from + encodeCellText(text.slice(left, offset)).length;
 }
 
 /* 【editing-3616·可见内容边界】格源码段（cellRangesOf 的 [from,to]）两端带着 Markdown 填充空白，

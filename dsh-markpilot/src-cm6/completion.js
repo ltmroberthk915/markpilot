@@ -142,6 +142,21 @@ function accept(index) {
   return true;
 }
 
+// A command ends in ASCII letters preceded by a slash or a backslash.
+// A bounded suffix made entirely of letters may still belong to a longer command.
+function couldStartCompletion(state) {
+  const { main, ranges } = state.selection;
+  if (!main.empty || ranges.length !== 1 || main.head === 0) return false;
+  const start = Math.max(0, main.head - 48);
+  const suffix = state.doc.sliceString(start, main.head);
+  for (let i = suffix.length - 1; i >= 0; i--) {
+    const c = suffix.charCodeAt(i);
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) continue;
+    return c === 47 || c === 92;
+  }
+  return start > 0;
+}
+
 /** token → 候选。返回 null 表示"当前不该有菜单"。 */
 function candidatesFor(state, manual) {
   if (state.selection.ranges.length !== 1 || codeBlockAt(state, state.selection.main.head)) return null;
@@ -213,7 +228,10 @@ export function mathCompletion() {
         // 【方向键安全·2026-10-07 实测缺陷】补全只在**键入**时开；任何"只动光标"的变化一律先关。
         // 否则：↑ 把光标送进公式源码（`\rho\eta` 这种满是反斜杠的行），菜单自己弹出来，
         // 而菜单打开时 ↑/↓ 被本模块的 keymap 吃掉 ⇒ 光标再也不动＝"上键无限循环"。
-        if (u.docChanged) schedule(u.view, false);
+        if (u.docChanged) {
+          if (couldStartCompletion(u.state)) schedule(u.view, false);
+          else if (raf || rows.length) close();
+        }
         else if (u.selectionSet) close();
         else if (u.geometryChanged || u.viewportChanged) place();
       }

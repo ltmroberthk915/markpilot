@@ -284,6 +284,7 @@ async function main() {
       const resumed=await capture(p,file,trace,'search-'+name+'-05-returned');
       if(resumed.cell.focus) {
         const prefix=arm.visiblePrefix||'';
+        if (arm.visibleCell) assert.equal(resumed.cell.text,arm.visibleCell,'entire visible cell renders the fixture, including math and escaped pipe');
         assert(resumed.cell.anchorInCell&&resumed.cell.headInCell,'returned owner has a real DOM selection in the cell');
         assert.deepEqual({anchor:resumed.cell.textAnchor,head:resumed.cell.textHead},
           {anchor:prefix.length+(arm.replace?0:query.length),head:prefix.length+query.length},'actual cell selection represents the found range or its real Right collapse');
@@ -321,7 +322,7 @@ async function main() {
     await test(ids.toolbar, async trace => { const detail = await searchArm('toolbar', trace); toolbarControl = true; return detail; }, wantsCell);
     await test(ids.cell, trace => searchArm('cell', trace));
     await test(ids.replace, trace => searchArm('body',trace,{name:'direct-replace',replace:true}));
-    await test(ids.encoded, trace => searchArm('body',trace,{name:'encoded',initial:'PRE_GUARD\n\n|H|K|\n|---|---|\n|a\\|b😀 $x+y$ KEEP|TAIL|\n\nPOST_GUARD\n',visiblePrefix:'a|b😀 $x+y$ ',closeCell:true}));
+    await test(ids.encoded, trace => searchArm('body',trace,{name:'encoded',initial:'PRE_GUARD\n\n|H|K|\n|---|---|\n|a\\|b😀 $x+y$ KEEP|TAIL|\n\nPOST_GUARD\n',visiblePrefix:'a|b😀 x+y ',visibleCell:'a|b😀 x+y KEEP',closeCell:true}));
     await test(ids.ordinary, trace => searchArm('body',trace,{name:'ordinary',query:'POST_GUARD'}));
     await test(ids.cross, trace => searchArm('body',trace,{name:'cross',query:'H|K',guard:'cross-cell'}));
     await test(ids.separator, trace => searchArm('body',trace,{name:'separator',query:'---',guard:'separator'}));

@@ -54,6 +54,7 @@ function fixture({holdReady = false, holdPath = false, holdCandidate = false, th
   const snapshots = new Map(), currentReply = deferred(), themeReply = deferred();
   const mainHandlers = {};
   let confirmChoice = () => true, composing = false, rejectReplace = false, epoch = 0, sourceRevision = 0;
+  const readyDeliveries = [];
   let resetCount = 0, currentCalls = 0, docPathCalls = 0, readyCalls = 0, text = null;
   const originalReset = store.reset.bind(store);
   store.reset = session => { resetCount++; return originalReset(session); };
@@ -86,9 +87,11 @@ function fixture({holdReady = false, holdPath = false, holdCandidate = false, th
     settingGet: key => Promise.resolve({ value: key === 'autosaveEnabled' ? false : 30000 }),
     themeGet: () => themeReply.promise,
     currentDoc: () => { currentCalls++; return currentReply.promise; },
-    docReady: () => {
+    docReady: delivery => {
       readyCalls++;
-      const result = mainHandlers['doc:ready'](e);
+      const count = calls.length;
+      const result = mainHandlers['doc:ready'](e, delivery);
+      readyDeliveries.push({delivery, pushed: calls.length > count});
       if (!holdReady) return Promise.resolve(result);
       const d = deferred(); readyReplies.push({d, result}); return d.promise;
     },
@@ -145,7 +148,7 @@ function fixture({holdReady = false, holdPath = false, holdCandidate = false, th
     };
   }
   return {
-    store, S, e, W, events, mpHost, calls, errors, register, startLoad, currentReply, themeReply, readyReplies, pathReplies,
+    store, S, e, W, events, mpHost, calls, errors, readyDeliveries, register, startLoad, currentReply, themeReply, readyReplies, pathReplies,
     init: () => window.handler.emit('init'), receive: doc => events.onDoc(doc), inspect: context.inspect,
     newDoc: context.newDoc, confirm: fn => { confirmChoice=fn;window.confirm = fn; },candidates,
     deliver:()=>{assert.equal(candidates.length,1);events.onDoc(candidates.shift());}, setComposing:value=>{composing=value;},rejectReplacement:()=>{rejectReplace=true;},
@@ -267,12 +270,16 @@ await test('failed blank apply rolls main and renderer back to the old document'
   h.register();h.S.filePath='D:/controlled/A.md';h.S.savedText='A';h.receive(h.store.metadata(h.S));const id=h.S.documentId;
   h.rejectReplacement();assert.equal(await h.newDoc({replace:true}),false);assert.equal(h.S.documentId,id);assert.equal(h.inspect().documentId,id);assert.equal(h.text,'A');
 });
-await test('clean file ready still pushes and returns complete owner metadata', async h => {
+await test('startup reads a single snapshot and legacy clean-file requests still push', async h => {
   h.S.filePath = 'D:/controlled/A.md'; h.S.savedText = 'A saved'; h.S.revision = 7; h.S.lastSavedRevision = 7;
   const id = h.S.documentId; h.register(); h.init(); await flush();
   assert.equal(h.text, 'A saved'); assert.equal(h.inspect().documentId, id); assert.equal(h.inspect().revision, 7);
   assert.equal(h.calls.filter(c => c.kind === 'open').length, 1);
   assert.equal(h.resets, 0); assert.equal(h.docPathCalls, 0);
+  assert.deepEqual(h.readyDeliveries, [{delivery:'startup-reply', pushed:false}]);
+  const legacy = await h.mpHost.docReady();
+  assert.deepEqual(h.readyDeliveries.at(-1), {delivery:undefined, pushed:true});
+  assert.equal(legacy.documentId, id); assert.equal(legacy.text, 'A saved');
   h.S.dirty = true; const count = h.calls.length, doc = await h.mpHost.docReady();
   assert.equal(h.calls.length, count, 'dirty file must not push saved text');
   assert.equal(doc.documentId, id); assert.equal(doc.revision, 7); assert.equal(doc.text, 'A saved');

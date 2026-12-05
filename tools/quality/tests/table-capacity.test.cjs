@@ -19,7 +19,8 @@ test('an ordinary invalid 8 KB separator is rejected within a bounded parser cal
 test('table width scanning accepts 140000 rows and preserves exact column maxima',async()=>{
  const [tables,context,{Text}]=await modules,source=fs.readFileSync(path.join(ROOT,'dsh-markpilot/src-cm6/main.js'),'utf8'),ast=require('acorn').parse(source,{ecmaVersion:'latest',sourceType:'module'});
  const code=['parseTableRow','tablePrefix','scanTables'].map(name=>{const n=ast.body.find(n=>n.type==='FunctionDeclaration'&&n.id.name===name);assert(n,name);return source.slice(n.start,n.end);}).join('\n');
- const scope={...tables,...context};
+ const {frontMatterOf}=await import(pathToFileURL(path.join(ROOT,'dsh-markpilot/src-cm6/frontmatter.js')).href);
+ const scope={frontMatterOf,...tables,...context};
  const scan=Function('scope','with(scope){'+code+';return scanTables;}')(scope);
  const text=['| 名称 | b |','| --- | --- |',...Array(140000).fill('| x | y |')];text[text.length-1]='| 最大列宽文本 | longest-value |';
  const actual=scan(Text.of(text),[]);assert.equal(actual.length,1);assert.equal(actual[0].rows.length,140000);

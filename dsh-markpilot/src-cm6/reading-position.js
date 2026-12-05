@@ -119,13 +119,15 @@ export function createReadingPositionController({
   let ready = false;
   let baselineTop = 0;
   let intentSerial = 0;
-  let applying = 0;
+  let activeRestore = null;
   let publishTimer = null;
+  let lastScrollActivity = 0;
   let lastPublished = null;
   let lastPublishedAt = 0;
   let notifySeq = 0;
   let lastResult = null;
   let lastUserAt = 0;
+  let observedTop = 0;
 
   const PUBLISH_IDLE_MS = 320;
   const PUBLISH_MIN_GAP_MS = 900;
@@ -139,38 +141,51 @@ export function createReadingPositionController({
     if (lastPublished && sameAnchor(anchor, lastPublished)) return;
     lastPublished = { ...anchor };
     lastPublishedAt = now();
-    const payload = { anchor: { ...anchor }, reason, seq: ++notifySeq, at: lastPublishedAt };
-    lastUserAt = lastPublishedAt;
+    const payload = { anchor: { ...anchor }, reason, seq: ++notifySeq, at: lastUserAt || lastPublishedAt };
     for (const subscriber of [...subscribers]) {
       try { subscriber(payload); } catch { /* a host subscriber must never break the editor */ }
     }
   }
 
   function publish(reason) {
-    if (!ready || applying) return;
+    if (!ready || activeRestore || !intentSerial) return;
     const active = currentView();
-    if (!active) return;
+    if (!active || !lastUserAt) return;
     const anchor = captureReadingAnchor(active);
     if (anchor) emit(anchor, reason);
   }
 
   function schedulePublish() {
-    if (!ready || applying || publishTimer !== null) return;
-    const elapsed = now() - lastPublishedAt;
-    const wait = Math.max(PUBLISH_IDLE_MS, PUBLISH_MIN_GAP_MS - elapsed);
-    publishTimer = schedule(() => {
+    if (!ready || activeRestore) return;
+    lastScrollActivity = now();
+    if (publishTimer !== null) return;
+    // A scroll checkpoint reads source coordinates and can flush a pending layout.
+    // Capture a settled viewport, with one periodic checkpoint on long gestures.
+    const deadline = lastScrollActivity + PUBLISH_MIN_GAP_MS;
+    function armTimer(wait) {
+      publishTimer = schedule(check, wait);
+      if (publishTimer && typeof publishTimer.unref === 'function') publishTimer.unref();
+    }
+    function check() {
       publishTimer = null;
-      publish('scroll');
-    }, wait);
-    if (publishTimer && typeof publishTimer.unref === 'function') publishTimer.unref();
+      const due = Math.max(lastPublishedAt + PUBLISH_MIN_GAP_MS,
+        Math.min(lastScrollActivity + PUBLISH_IDLE_MS, deadline));
+      const remaining = due - now();
+      if (remaining > 0) armTimer(remaining);
+      else publish('scroll');
+    }
+    armTimer(Math.max(PUBLISH_IDLE_MS, lastPublishedAt + PUBLISH_MIN_GAP_MS - lastScrollActivity));
   }
 
   function onScroll() {
-    if (!ready || applying) return;
+    if (!ready || activeRestore || !intentSerial) return;
     const active = currentView();
     if (!active) return;
     try {
-      if (intentSerial === 0 && Math.abs(active.scrollDOM.scrollTop - baselineTop) < 1) return;
+      const top = active.scrollDOM.scrollTop;
+      if (top === observedTop) return;
+      observedTop = top;
+      lastUserAt = now();
     } catch { return; }
     schedulePublish();
   }
@@ -179,7 +194,7 @@ export function createReadingPositionController({
     if (!ready) return;
     // A wheel/pointer/navigation key during a pending restore must cancel it.
     intentSerial += 1;
-    if (applying) return;
+    activeRestore = null;
     schedulePublish();
   }
 
@@ -202,6 +217,7 @@ export function createReadingPositionController({
 
   function attach(nextView) {
     if (view === nextView) return;
+    reset();
     detachView();
     view = nextView;
     if (!view) return;
@@ -217,21 +233,25 @@ export function createReadingPositionController({
   function arm() {
     const active = currentView();
     ready = !!active;
+    activeRestore = null;
     intentSerial = 0;
+    lastUserAt = 0;
     lastPublishedAt = 0;
     lastPublished = active ? captureReadingAnchor(active) : null;
     try { baselineTop = active ? active.scrollDOM.scrollTop : 0; } catch { baselineTop = 0; }
+    observedTop = baselineTop;
     return ready;
   }
 
   function reset() {
     ready = false;
     intentSerial = 0;
-    applying = 0;
+    activeRestore = null;
     lastPublished = null;
     lastPublishedAt = 0;
     lastUserAt = 0;
     baselineTop = 0;
+    observedTop = 0;
     lastResult = null;
     if (publishTimer !== null) { cancelSchedule(publishTimer); publishTimer = null; }
   }
@@ -243,14 +263,14 @@ export function createReadingPositionController({
   function apply(value) {
     const active = currentView();
     if (!active) return Promise.resolve({ ok: false, reason: 'not-ready' });
-    if (applying) return Promise.resolve({ ok: false, reason: 'busy' });
+    if (activeRestore) return Promise.resolve({ ok: false, reason: 'busy' });
     // A real user scroll before the swap response arrived owns the viewport.
     if (intentSerial > 0) return Promise.resolve({ ok: false, reason: 'user-active' });
     const anchor = clampReadingAnchor(value, active.state.doc);
     if (!anchor) return Promise.resolve({ ok: false, reason: 'invalid-anchor' });
     const target = { view: active, doc: active.state.doc, epoch: epochOf(active), intent: intentSerial };
     const pos = anchor.from + anchor.ch;
-    applying += 1;
+    activeRestore = target;
     let done = false;
     let finish;
     const promise = new Promise(resolve => { finish = resolve; });
@@ -258,20 +278,24 @@ export function createReadingPositionController({
     const settle = (ok, reason) => {
       if (done) return;
       done = true;
-      applying = Math.max(0, applying - 1);
-      if (active === currentView()) {
-        try { baselineTop = active.scrollDOM.scrollTop; } catch { /* ignore */ }
-        lastPublished = captureReadingAnchor(active);
-        lastPublishedAt = 0;
+      const result = { ok, reason: reason || null, anchor: { ...anchor } };
+      if (activeRestore === target) {
+        const current = currentView();
+        activeRestore = null;
+        if (current === target.view && current.state.doc === target.doc && epochOf(current) === target.epoch) {
+          try { observedTop = baselineTop = current.scrollDOM.scrollTop; } catch { /* ignore */ }
+          lastPublished = captureReadingAnchor(current);
+          lastPublishedAt = 0;
+          lastResult = result;
+        }
       }
-      lastResult = { ok, reason: reason || null, anchor: { ...anchor } };
-      finish(lastResult);
+      finish(result);
     };
 
     const valid = () => {
       const current = currentView();
       return !!current && current === target.view && current.state.doc === target.doc &&
-        (!epochOf || epochOf(current) === target.epoch) && target.intent === intentSerial && applying > 0;
+        epochOf(current) === target.epoch && target.intent === intentSerial && activeRestore === target;
     };
 
     // Source-position estimate from CM's height map; no scrollIntoView effect,
@@ -345,9 +369,12 @@ export function createReadingPositionController({
 
   /** Final anchor for a normal close/flush; null when the user never actually moved the viewport. */
   function flush(reason = 'flush') {
-    if (!ready || applying || intentSerial === 0) return null;
+    if (!ready || activeRestore || intentSerial === 0) return null;
     const active = currentView();
     if (!active) return null;
+    const top = active.scrollDOM.scrollTop;
+    if (top !== observedTop) { observedTop = top; lastUserAt = now(); }
+    if (!lastUserAt) return null;
     const anchor = captureReadingAnchor(active);
     if (!anchor) return null;
     lastPublished = { ...anchor };
@@ -368,13 +395,14 @@ export function createReadingPositionController({
     apply,
     flush,
     subscribe,
+    noteNavigation: onIntent,
     capture: () => captureReadingAnchor(currentView()),
     inspect: () => ({
       attached: !!view,
       ready,
       baselineTop,
       intentSerial,
-      applying,
+      applying: Number(!!activeRestore),
       lastPublished: lastPublished ? { ...lastPublished } : null,
       lastResult: lastResult ? { ...lastResult } : null,
       subscribers: subscribers.size,

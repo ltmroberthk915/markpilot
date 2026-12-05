@@ -25,3 +25,21 @@ test('row context cache preserves semantic paths, endpoints, code ownership and 
  assert(none.path.some(p=>p.kind==='list'));assert(!code.path.some(p=>p.kind==='list'));assert.notStrictEqual(none,code);
  assert(comparisons>200);
 });
+
+test('structural rows and successive formulas use existing physical line bounds',async()=>{
+ const {EditorState}=await import(url('dsh-markpilot/node_modules/@codemirror/state/dist/index.js'));
+ const {containerContext,createContainerContextReader}=await import(url('dsh-markpilot/src-cm6/container-presentation.js'));
+ const {scanStructuralContext}=await import(url('dsh-markpilot/src-cm6/markdown-context.js'));
+ const doc=EditorState.create({doc:'> $a$ and $b$\n\nplain $c$ and $d$\n\n- $e$ and $f$'}).doc;
+ const structure=scanStructuralContext(doc);
+ let lineReads=0;
+ const measured={length:doc.length,lineAt(pos){lineReads++;return doc.lineAt(pos);}};
+ const read=createContainerContextReader(measured,structure);
+ for(const n of [1,3,5]){
+   const row=doc.line(n);
+   for(let pos=row.from;pos<=row.to;pos++)for(const base of [0,1]){
+     assert.deepEqual(read(pos,null,base),containerContext(doc,pos,null,base,structure));
+   }
+ }
+ assert.equal(lineReads,1,'the plain row needs one lookup; structural records already carry complete row boundaries');
+});

@@ -257,16 +257,27 @@ export function renderInlineSegment(value, options = {}, base = 0) {
   return out.join('');
 }
 
-export function renderInline(value, options = {}) {
-  const source = String(value ?? '');
-  if (!/<br\s*\/?>/i.test(source)) return renderInlineSegment(source, options);
-  const spans = inlineCodeSpans(source), out = [];
-  let start = 0, index = 0;
+export function inlineBreaks(source) {
+  if (!/<br\s*\/?>/i.test(source)) return [];
+  const spans = inlineCodeSpans(source), breaks = [];
+  let index = 0;
   for (const br of source.matchAll(/<br\s*\/?>/gi)) {
     while (index < spans.length && spans[index].to <= br.index) index++;
     if (spans[index] && spans[index].from <= br.index) continue;
-    out.push(renderInlineSegment(source.slice(start, br.index), options, start), '<br>');
-    start = br.index + br[0].length;
+    breaks.push({from: br.index, to: br.index + br[0].length});
+  }
+  return breaks;
+}
+
+export function renderInline(value, options = {}) {
+  const source = String(value ?? ''), breaks = inlineBreaks(source);
+  if (!breaks.length) return renderInlineSegment(source, options);
+  const out = [];
+  let start = 0;
+  for (const {from, to} of breaks) {
+    const tag = options.cellOffsets ? '<br data-mp-break-from="' + from + '" data-mp-break-to="' + to + '">' : '<br>';
+    out.push(renderInlineSegment(source.slice(start, from), options, start), tag);
+    start = to;
   }
   out.push(renderInlineSegment(source.slice(start), options, start));
   return out.join('');

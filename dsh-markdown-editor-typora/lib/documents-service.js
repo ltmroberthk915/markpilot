@@ -2426,7 +2426,11 @@ export function createDocumentsService(deps) {
   function auditRevisionMatches(groups) {
     return groups.some(group => group.kind === 'insert')
       ? (a, b) => typeof a === 'string' && a === b
-      : sameRevisionContent;
+      : (a, b) => {
+        const left = parseRevisionId(a), right = parseRevisionId(b);
+        if (left?.kind === 'live' && right?.kind === 'live' && left.epoch === right.epoch) return a === b;
+        return sameRevisionContent(a, b);
+      };
   }
 
   async function reviewGroups(payload) {
@@ -2581,35 +2585,52 @@ export function createDocumentsService(deps) {
   }
 
   // Map an inverse edit from the group-result coordinate space through the
-  // retained user changes that happened after the group. A user change that
-  // intersects the inverse span (or touches a zero-width inverse point) makes
-  // the ordering ambiguous: return null and let the caller keep the draft.
-  function mapInverseThroughChanges(edits, rows, currentText) {
+  // retained user changes. A pure insertion can lose individual characters
+  // without losing the identity of its surviving text. A replaced passage
+  // needs its whole result or a proven gap to restore the original.
+  function mapInverseThroughChanges(edits, rows, currentText, allowManualRemoval) {
     const mapped = [];
     for (const edit of edits) {
       let from = edit.from, to = edit.to;
+      let expected = edit.expect;
       for (const row of rows) {
         const changes = normalizeLiveChanges(row.changes);
         if (!changes) return null;
         const baseFrom = from, baseTo = to;
-        let shiftFrom = 0, shiftTo = 0;
+        let shift = 0;
+        const deletions = [];
         for (const change of changes) {
-          const delta = change.insert.length - (change.to - change.from);
-          if (baseFrom === baseTo) {
-            // Inserting the restored text at one point is ambiguous when the
-            // user also edited that exact point.
-            if (change.from <= baseFrom && baseFrom <= change.to) return null;
+          const start = Math.max(change.from, baseFrom), end = Math.min(change.to, baseTo);
+          if (allowManualRemoval && !row.groupId && change.insert === '' && start < end
+            && (!edit.insert || (start === baseFrom && end === baseTo))) {
+            // Two backspaces may arrive together. If they also erased a
+            // left neighbour, the restoration gap starts that much earlier.
+            shift -= start - change.from;
+            deletions.push(change);
+            continue;
           }
-          if (change.to <= baseFrom) { shiftFrom += delta; shiftTo += delta; }
+          // After an exact deletion the gap still separates left and right.
+          // Deleting up to, or starting at, that gap preserves its position.
+          // Typing at it or deleting across it loses that proof.
+          if (baseFrom === baseTo && change.from <= baseFrom && baseFrom <= change.to
+            && !(edit.expect && !row.groupId && change.insert === '' && change.from < change.to
+              && (change.to === baseFrom || change.from === baseTo))) return null;
+          if (change.to <= baseFrom) shift += change.insert.length - (change.to - change.from);
           else if (change.from >= baseTo) { /* after the inverse span */ }
           else return null;
         }
-        from += shiftFrom; to += shiftTo;
+        for (const deletion of deletions.reverse()) {
+          expected = expected.slice(0, Math.max(0, deletion.from - baseFrom)) + expected.slice(deletion.to - baseFrom);
+        }
+        if (deletions.length && !expected && changes.some(change => change.insert &&
+          deletions.some(deletion => change.to === deletion.from || change.from === deletion.to))) return null;
+        from += shift;
+        to = from + expected.length;
       }
       if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < from || to > currentText.length)
         return null;
-      if (currentText.slice(from, to) !== edit.expect) return null;
-      mapped.push({ from, to, insert: edit.insert });
+      if (currentText.slice(from, to) !== expected) return null;
+      if (expected || edit.insert) mapped.push({ from, to, insert: edit.insert });
     }
     mapped.sort((a, b) => a.from - b.from);
     let end = 0;
@@ -2652,9 +2673,8 @@ export function createDocumentsService(deps) {
     }
     const inverted = invertAgentGroup(snapshot.text, group.changes);
     requireGroupBaseIdentity(group, inverted.baseText);
-    const edits = mapInverseThroughChanges(inverted.inverse, rows, a.text);
+    const edits = mapInverseThroughChanges(inverted.inverse, rows, a.text, group.kind === 'edit' || group.kind === 'insert');
     if (!edits) return { unproven: 'intervening-overlap' };
-    if (edits.length === 0) return { unproven: 'no-inverse' };
     return { edits, targetText: applyChanges(a.text, edits), selective: true, interveningEdits: rows.length };
   }
 
@@ -2707,7 +2727,10 @@ export function createDocumentsService(deps) {
     // the same room transaction; clearing before the append would make the
     // append itself refuse as a conflict.
     const hadConflictGroup = groups.some((group) => group.kind === 'conflict-resolve');
-    const currentMatches = matches(groups[groups.length - 1].resultRevision, a.revisionId);
+    const lastRevision = groups[groups.length - 1].resultRevision;
+    const currentMatches = payload?.requireRecordedHistory === true
+      ? lastRevision === a.revisionId
+      : matches(lastRevision, a.revisionId);
     let plan;
     if (currentMatches) {
       try { plan = { targetText: planGroupUndo(groups, a.text), selective: false }; }

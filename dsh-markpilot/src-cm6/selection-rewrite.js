@@ -102,6 +102,72 @@ export function diffSummary(ops) {
   return { runs, deleteChars, insertChars, changed: deleteChars + insertChars > 0 };
 }
 
+// Blank lines that survived the rewrite can separate decisions. Everything inside
+// an existing formula, fence or table shares a decision, including a selection
+// that starts halfway through the owner. Changes to delimiters stay together.
+const sharedReference = /\[[^\]\n]*\]|\\(?:begin|end|label|[a-zA-Z]*[rR]ef[a-zA-Z]*|[cC]ite[a-zA-Z]*|bibitem|(?:new|renew|provide)command)\*?\s*\{[^{}\n]*\}|\\(?:[egx]?def)\s*\\[A-Za-z@]+/g;
+
+export function planRewrite(before, after, canSeparate) {
+  const standaloneProse = !canSeparate && !/(\$\$|\x60{3}|~{3}|\\\[|\\begin\b|<)/.test(before + after);
+  const breaks = /(\n(?:[ \t]*\n)+)/;
+  const oldParts = before.split(breaks), newParts = after.split(breaks);
+  const aligned = oldParts.length === newParts.length &&
+    oldParts.every((s, i) => !(i % 2) || s === newParts[i]);
+  const original = aligned ? oldParts : [before], proposed = aligned ? newParts : [after];
+  const changedSize = original.reduce((total, s, i) =>
+    total + (s === proposed[i] ? 0 : s.length + proposed[i].length), 0);
+  const blocks = [];
+  let pos = 0, group = 0, separator = false, structural = false;
+  let deleteChars = 0, insertChars = 0;
+  for (let i = 0; i < original.length; i++) {
+    const old = original[i], next = proposed[i];
+    if (aligned && i % 2) {
+      if (standaloneProse || canSeparate?.(pos + 1)) separator = true;
+    } else if (old !== next) {
+      if (blocks.length && separator) group++;
+      separator = false;
+      // Bound the total LCS budget even when many paragraphs have changed.
+      const maxCells = Math.ceil(4_000_000 * (old.length + next.length) / changedSize);
+      const summary = diffSummary(wordDiff(old, next, { maxCells }));
+      // Renaming an identifier can couple two distant paragraphs even when
+      // every bracket and backslash stayed in place.
+      if (!structural && original.length > 1 && /[[\\]/.test(old + next)) {
+        const a = old.match(sharedReference) || [], b = next.match(sharedReference) || [];
+        if (a.length !== b.length || a.some((name, index) => name !== b[index])) structural = true;
+      }
+      let at = pos;
+      const changes = [];
+      for (const run of summary.runs) {
+        const end = at + run.before.length;
+        if (run.kind !== 'equal') {
+          changes.push({ from: at, to: end, insert: run.after });
+          if (/[\r\n$\\\x60~{}[\]|<>_*#!()]/u.test(run.before + run.after)) structural = true;
+        }
+        at = end;
+      }
+      blocks.push({ from: pos, to: pos + old.length, group, runs: summary.runs, changes });
+      deleteChars += summary.deleteChars;
+      insertChars += summary.insertChars;
+    }
+    pos += old.length;
+  }
+  const decisions = [];
+  for (const block of blocks) {
+    if (structural) block.group = 0;
+    const previous = decisions.at(-1);
+    if (!previous || previous.group !== block.group) {
+      decisions.push(block);
+      continue;
+    }
+    const between = before.slice(previous.to, block.from);
+    if (between) previous.runs.push({ kind: 'equal', before: between, after: between });
+    for (const run of block.runs) previous.runs.push(run);
+    for (const edit of block.changes) previous.changes.push(edit);
+    previous.to = block.to;
+  }
+  return { blocks: decisions, groups: decisions.length, deleteChars, insertChars };
+}
+
 /** 请求体：**只有选区**（外加语言提示与用途），没有任何整篇文档字段。
  *  这是产品承诺的落地处 —— 任何新增字段都必须先问"它会不会泄露正文其余部分"。 */
 export function buildRequest({ text, instruction, language, app } = {}) {
@@ -318,17 +384,20 @@ export function installSelectionRewrite(options = {}) {
     const range = selection.main;
     if (range.empty) return null;
     const from = range.from, to = range.to;
+    if (to - from > MAX_SELECTION_CHARS) {
+      for (const piece of state.doc.iterRange(from, to)) {
+        if (/\S/u.test(piece)) return { tooLong: true, chars: to - from };
+      }
+      return null;
+    }
     const text = state.doc.sliceString(from, to);
     if (!text.trim()) return null;
-    if (text.length > MAX_SELECTION_CHARS) return { tooLong: true, chars: text.length };
     return {
       from, to, text,
-      anchor: range.anchor, head: range.head,
-      prefix: state.doc.sliceString(0, from),
-      suffix: state.doc.sliceString(to),
+      originalDoc: state.doc,
+      checkedDoc: state.doc,
       scope: scopeNow(viewInstance),
       view: viewInstance,
-      docLength: state.doc.length,
     };
   }
 
@@ -364,10 +433,15 @@ export function installSelectionRewrite(options = {}) {
       const main = selection.main;
       if (!main || main.from !== target.from || main.to !== target.to) return false;
     }
-    /* ④ 内容逐字节没变（区间 + 前缀）。 */
+    // Text is immutable. Focus, scrolling and idle checks of a verified
+    // version cost no text reads. After an edit, compare through the selection
+    // using the rope's shared subtrees, preserving the original prefix guard.
     try {
-      if (state.doc.sliceString(target.from, target.to) !== target.text) return false;
-      if (state.doc.sliceString(0, target.from) !== target.prefix) return false;
+      if (state.doc !== target.checkedDoc && state.doc !== target.originalDoc) {
+        target.originalThroughSelection ??= target.originalDoc.slice(0, target.to);
+        if (!state.doc.slice(0, target.to).eq(target.originalThroughSelection)) return false;
+      }
+      target.checkedDoc = state.doc;
     } catch { return false; }
     return true;
   }
@@ -379,8 +453,7 @@ export function installSelectionRewrite(options = {}) {
   /* ---- 面板 DOM ---- */
 
   const CSS_ID = 'mp-rewrite-style';
-  const ANCHOR_CLASS = 'mp-rw-anchor';
-  let anchorEl = null;
+  let positionFrame = 0;
 
   function ensureStyle() {
     if (document.getElementById(CSS_ID)) return;
@@ -389,31 +462,39 @@ export function installSelectionRewrite(options = {}) {
     style.textContent = `
 .mp-rw-panel{position:fixed;z-index:75;left:50%;transform:translateX(-50%);bottom:64px;
   width:min(760px,calc(100vw - 48px));max-height:min(62vh,520px);display:flex;flex-direction:column;
-  background:var(--mp-bg,#fff);color:var(--mp-fg,#1f2328);
+  --rw-paper:var(--mp-bg,#fff);--rw-alpha:var(--mp-rewrite-alpha,100%);color:var(--mp-fg,#1f2328);
   border:1px solid var(--mp-border,#d0d7de);border-radius:10px;
   box-shadow:0 10px 30px rgba(0,0,0,.18);font:13px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;
   overflow:hidden}
 .mp-rw-head{display:flex;align-items:center;gap:8px;padding:8px 12px;
-  border-bottom:1px solid var(--mp-border,#d0d7de);background:var(--mp-codeBg,rgba(127,127,127,.06))}
+  border-bottom:1px solid var(--mp-border,#d0d7de);
+  background:color-mix(in srgb,var(--mp-codeBg,color-mix(in srgb,var(--rw-paper) 94%,#7f7f7f)) var(--rw-alpha),transparent)}
 .mp-rw-title{font-weight:600;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mp-rw-stat{opacity:.72;font-variant-numeric:tabular-nums;white-space:nowrap}
-.mp-rw-body{padding:10px 12px;overflow:auto;flex:1;white-space:pre-wrap;word-break:break-word}
-.mp-rw-body.is-pending{opacity:.72}
+.mp-rw-body{padding:10px 12px;overflow:auto;flex:1;min-height:0;overscroll-behavior:contain;white-space:pre-wrap;overflow-wrap:anywhere;
+  background:color-mix(in srgb,var(--rw-paper) var(--rw-alpha),transparent)}
+.mp-rw-block+.mp-rw-block{margin-top:12px;border-top:1px solid var(--mp-border,#d0d7de);padding-top:10px}
+.mp-rw-location{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px}
+.mp-rw-choice{font:inherit;color:inherit;background:transparent;border:1px solid var(--mp-border,#d0d7de);border-radius:5px;padding:2px 8px;cursor:pointer}
+.mp-rw-choice[aria-pressed=true]{border-color:var(--mp-primary,#0969da)}
+.mp-rw-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.mp-rw-pane{min-width:0;border-inline-start:2px solid var(--mp-border,#d0d7de);padding-inline-start:8px}
+.mp-rw-caption{font-weight:600;font-size:12px;opacity:.78;margin-bottom:3px}
+.mp-rw-block[data-included=false] .mp-rw-after{opacity:.62}
+@media(max-width:720px){.mp-rw-columns{grid-template-columns:minmax(0,1fr);gap:6px}}
+.mp-rw-body.is-pending{color:color-mix(in srgb,var(--mp-fg,#1f2328) 72%,var(--rw-paper))}
 .mp-rw-body.is-error{color:#b32d2e}
 .mp-rw-foot{display:flex;gap:8px;justify-content:flex-end;padding:8px 12px;
-  border-top:1px solid var(--mp-border,#d0d7de);background:rgba(127,127,127,.04)}
+  border-top:1px solid var(--mp-border,#d0d7de);
+  background:color-mix(in srgb,color-mix(in srgb,var(--rw-paper) 96%,#7f7f7f) var(--rw-alpha),transparent)}
 .mp-rw-btn{font:inherit;padding:4px 12px;border-radius:6px;cursor:pointer;
   border:1px solid var(--mp-border,#d0d7de);background:transparent;color:inherit}
 .mp-rw-btn:hover{background:rgba(127,127,127,.14)}
 .mp-rw-btn.primary{border-color:var(--mp-primary,#0969da);background:var(--mp-primary,#0969da);color:#fff}
 .mp-rw-btn:disabled{opacity:.45;cursor:default}
-.mp-rw-del{color:#b32d2e;text-decoration:line-through;text-decoration-thickness:1.5px}
-.mp-rw-ins{color:#1a7f37;text-decoration:underline;text-decoration-thickness:1.5px;text-underline-offset:2px}
-.mp-rw-anchor{position:fixed;z-index:74;pointer-events:none;border-radius:3px;
-  background:color-mix(in srgb,var(--mp-primary,#0969da) 12%,transparent);
-  outline:1px dashed color-mix(in srgb,var(--mp-primary,#0969da) 55%,transparent);outline-offset:1px}
+.mp-rw-del{background:rgba(214,72,66,.16);text-decoration:line-through;text-decoration-color:#c54540}
+.mp-rw-ins{background:rgba(45,165,95,.18);text-decoration:underline;text-decoration-color:#268650;text-underline-offset:2px}
 @media (prefers-color-scheme:dark){
-  .mp-rw-del{color:#ff7b72}.mp-rw-ins{color:#7ee787}
   .mp-rw-panel{box-shadow:0 10px 30px rgba(0,0,0,.5)}
 }`;
     document.head.appendChild(style);
@@ -463,25 +544,73 @@ export function installSelectionRewrite(options = {}) {
     });
   }
 
-  function renderDiff(node, summary) {
+  function renderDiff(node, current) {
+    const { plan, included, target } = current;
     node.body.classList.remove('is-pending', 'is-error');
     node.body.textContent = '';
     const frag = document.createDocumentFragment();
-    for (const run of summary.runs) {
-      const plain = (text) => frag.appendChild(document.createTextNode(text));
-      if (run.kind === 'equal') { plain(run.after); continue; }
-      const span = (cls, text) => {
-        const el = document.createElement('span');
-        el.className = cls;
-        el.textContent = text;
-        frag.appendChild(el);
-      };
-      if (run.kind === 'replace') { span('mp-rw-del', run.before); span('mp-rw-ins', run.after); }
-      else if (run.kind === 'delete') span('mp-rw-del', run.before);
-      else span('mp-rw-ins', run.after);
+    const choices = [];
+    function element(tag, cls, text) {
+      const el = document.createElement(tag);
+      el.className = cls;
+      if (text !== undefined) el.textContent = text;
+      return el;
     }
+    function showChoice(group, row) {
+      const selected = included[group];
+      const button = choices[group];
+      button.setAttribute('aria-pressed', String(selected));
+      button.textContent = selected ? '✓ 采用建议' : '保留原文';
+      row.dataset.included = String(selected);
+      let removed = 0, added = 0;
+      for (const block of plan.blocks) if (included[block.group]) {
+        for (const edit of block.changes) {
+          removed += edit.to - edit.from;
+          added += edit.insert.length;
+        }
+      }
+      node.stat.textContent = '−' + removed + ' 字 / +' + added + ' 字';
+      const acceptButton = node.buttons.find(b => b.dataset.mpRewriteAction === 'accept');
+      if (acceptButton) acceptButton.disabled = !included.some(Boolean);
+    }
+    for (const block of plan.blocks) {
+      const row = element('section', 'mp-rw-block');
+      const first = target.originalDoc.lineAt(target.from + block.from).number;
+      const last = target.originalDoc.lineAt(target.from + Math.max(block.from, block.to - 1)).number;
+      const rangeLabel = first === last ? '第 ' + first + ' 行' : '第 ' + first + '–' + last + ' 行';
+      const location = element('div', 'mp-rw-location');
+      location.appendChild(element('span', 'mp-rw-lines', rangeLabel));
+      if (plan.groups > 1) {
+        const button = element('button', 'mp-rw-choice', '✓ 采用建议');
+        choices[block.group] = button;
+        button.type = 'button';
+        button.setAttribute('aria-label', rangeLabel + '采用建议');
+        button.setAttribute('aria-pressed', 'true');
+        button.dataset.mpRewriteAction = 'choose';
+        button.addEventListener('click', () => {
+          if (session !== current) return;
+          included[block.group] = !included[block.group];
+          showChoice(block.group, row);
+        });
+        location.appendChild(button);
+      }
+      const columns = element('div', 'mp-rw-columns');
+      for (const [side, caption, mark] of [['before', '原文', 'mp-rw-del'], ['after', '建议', 'mp-rw-ins']]) {
+        const pane = element('div', 'mp-rw-pane');
+        const contents = element('div', 'mp-rw-' + side);
+        for (const run of block.runs) {
+          if (!run[side]) continue;
+          contents.appendChild(run.kind === 'equal' ? document.createTextNode(run[side]) : element('span', mark, run[side]));
+        }
+        pane.append(element('div', 'mp-rw-caption', caption), contents);
+        columns.appendChild(pane);
+      }
+      row.append(location, columns);
+      frag.appendChild(row);
+    }
+    node.choices = choices;
     node.body.appendChild(frag);
-    node.stat.textContent = `−${summary.deleteChars} 字 / +${summary.insertChars} 字`;
+    node.stat.textContent = `−${plan.deleteChars} 字 / +${plan.insertChars} 字`;
   }
 
   function renderMessage(node, text, kind) {
@@ -491,37 +620,39 @@ export function installSelectionRewrite(options = {}) {
     if (kind === 'pending') node.stat.textContent = '';
   }
 
-  /* ---- 就地锚点（辅助视觉，全部 try/catch；失败不留残迹） ---- */
-
-  function paintAnchor() {
-    clearAnchor();
+  // Keep the review on the side of the selection with room. Measure only
+  // while a review is open and the viewport actually moves or changes size.
+  function positionPanel() {
+    positionFrame = 0;
     const v = view();
-    if (!v || !session || !session.target || !v.coordsAtPos || !v.dom || !v.dom.isConnected) return;
-    try {
-      const { from } = session.target;
-      const line = v.state.doc.lineAt(from);
-      const start = v.coordsAtPos(line.from);
-      const end = v.coordsAtPos(Math.min(line.to, line.from + 400));
-      if (!start || !end) return;
-      const el = document.createElement('div');
-      el.className = ANCHOR_CLASS;
-      const zoom = parseFloat(getComputedStyle(v.contentDOM).zoom) || 1;
-      el.style.left = `${Math.min(start.left, end.left)}px`;
-      const height = Math.max(1, Math.round(1.45 * (start.bottom - start.top)));
-      el.style.top = `${start.top}px`;
-      el.style.width = `${Math.max(8, Math.abs(end.left - start.left) || 8) / zoom}px`;
-      el.style.height = `${height / zoom}px`;
-      (document.body || document.documentElement).appendChild(el);
-      anchorEl = el;
-    } catch { anchorEl = null; }
+    if (!session || !panel || !v?.scrollDOM || !v.dom?.isConnected) return;
+    const bounds = v.scrollDOM.getBoundingClientRect();
+    const toolbar = document.querySelector('.mp-toolbar')?.getBoundingClientRect();
+    const top = Math.max(8, bounds.top + 6, (toolbar?.bottom || 0) + 6);
+    const bottom = Math.min(window.innerHeight - 8, bounds.bottom - 6);
+    const { from, to } = session.target;
+    const shown = v.viewport;
+    const start = from >= shown.from && from <= shown.to ? v.coordsAtPos(from, 1) : null;
+    const end = to >= shown.from && to <= shown.to ? v.coordsAtPos(to, -1) : null;
+    const above = Math.min(bottom, Math.max(top, start?.top ?? (from < shown.from ? top : bottom))) - top - 6;
+    const below = bottom - Math.max(top, Math.min(bottom, end?.bottom ?? (to > shown.to ? bottom : top))) - 6;
+    const onTop = above > below;
+    const room = Math.max(above, below);
+    const el = panel.el;
+    el.style.top = onTop ? top + 'px' : 'auto';
+    el.style.bottom = onTop ? 'auto' : Math.max(0, window.innerHeight - bottom) + 'px';
+    el.style.maxHeight = Math.min(520, Math.max(0, bottom - top), Math.max(144, room)) + 'px';
   }
 
-  function clearAnchor() {
-    if (anchorEl) { try { anchorEl.remove(); } catch { /* 已移除 */ } anchorEl = null; }
+  function queuePosition(event) {
+    if (!panel || positionFrame || !window.requestAnimationFrame) return;
+    if (event?.target?.nodeType && panel.el.contains(event.target)) return;
+    positionFrame = window.requestAnimationFrame(positionPanel);
   }
 
   function detach() {
-    clearAnchor();
+    if (positionFrame) window.cancelAnimationFrame(positionFrame);
+    positionFrame = 0;
     stopWatch();
     if (panel) {
       try { panel.el.remove(); } catch { /* 已被移除 */ }
@@ -595,13 +726,13 @@ export function installSelectionRewrite(options = {}) {
          再按 Tab —— 那时若只轮转，就退化成"按不出采纳"（这正是先前实测到的缺陷）。
          可达性由 Shift+Tab 保证（永远轮转），以及失败/等待态一律轮转。 */
       const onButton = !!(target && target.dataset && target.dataset.mpRewriteAction);
-      if (ready && !event.shiftKey) {
+      if (ready && !event.shiftKey && target.dataset?.mpRewriteAction !== 'choose') {
         event.preventDefault();
         event.stopImmediatePropagation();
         if (!event.repeat) accept();
         return;
       }
-      const list = (panel.buttons || []).filter(b => !b.disabled);
+      const list = [...(panel.choices || []), ...panel.buttons].filter(b => !b.disabled);
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!list.length) return;
@@ -628,6 +759,8 @@ export function installSelectionRewrite(options = {}) {
     installed = true;
     document.addEventListener('keydown', onPanelKeyDown, true);
     document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('scroll', queuePosition, true);
+    window.addEventListener?.('resize', queuePosition);
   }
 
   function uninstall() {
@@ -635,6 +768,8 @@ export function installSelectionRewrite(options = {}) {
     installed = false;
     document.removeEventListener('keydown', onPanelKeyDown, true);
     document.removeEventListener('selectionchange', onSelectionChange);
+    document.removeEventListener('scroll', queuePosition, true);
+    window.removeEventListener?.('resize', queuePosition);
   }
 
   /* ---- 失效侦测：宿主可显式调 onDocChange；另有面板存活期间的轻量轮询兜底 ----
@@ -648,7 +783,6 @@ export function installSelectionRewrite(options = {}) {
     const v = view();
     if (!v) { fail('view-gone'); return; }
     if (!targetStillValid(v, session.target, { requireSelection: false })) fail('stale');
-    else paintAnchor();
   }
 
   function onSelectionChange() {
@@ -726,15 +860,36 @@ export function installSelectionRewrite(options = {}) {
     }
     if (v.state.readOnly) { toast(labels.readOnly, 2600); return false; }
     const { from, to } = current.target;
-    const insert = current.result;
+    const changes = [];
+    let cursor = to;
+    for (const block of current.plan.blocks) {
+      if (!current.included[block.group]) continue;
+      for (const edit of block.changes) {
+        changes.push({ from: from + edit.from, to: from + edit.to, insert: edit.insert });
+        cursor += edit.insert.length - (edit.to - edit.from);
+      }
+    }
+    if (!changes.length) return false;
+    let insert;
     try {
-      v.dispatch({
-        changes: { from, to, insert },
-        selection: EditorSelection.cursor(from + insert.length),
+      const state = v.state;
+      const expected = state.changes(changes);
+      const tr = state.update({
+        changes: expected,
+        selection: EditorSelection.cursor(cursor),
         userEvent: 'input.ai-rewrite',
         scrollIntoView: true,
         annotations: isolateHistory.of('full'),
       });
+      // Protected image payloads and table commands can filter a transaction
+      // without throwing. Only deliver the exact substitutions the user saw.
+      if (!tr.docChanged || (tr.changes !== expected &&
+          JSON.stringify(tr.changes.toJSON()) !== JSON.stringify(expected.toJSON()))) {
+        toast('选区包含受保护的内容，未能采纳这组修改', 3000);
+        return false;
+      }
+      v.dispatch(tr);
+      insert = tr.newDoc.sliceString(from, cursor);
     } catch (error) {
       toast(`${labels.failed}：${String(error?.message || error)}`, 4000);
       emit('failed', { id: current.id, code: 'dispatch', message: String(error?.message || error) });
@@ -778,7 +933,7 @@ export function installSelectionRewrite(options = {}) {
     };
     install();
     startWatch();
-    paintAnchor();
+    queuePosition();
     renderMessage(node, labels.pending, 'pending');
     setButtons(node, [{ label: labels.reject, action: 'reject', onClick: () => { reject('user'); } }]);
     emit('pending', { id, from: target.from, to: target.to });
@@ -827,8 +982,7 @@ export function installSelectionRewrite(options = {}) {
           emit('failed', { id, code: 'empty-reply', message: labels.emptyReply });
           return;
         }
-        const summary = diffSummary(wordDiff(target.text, cleaned));
-        if (!summary.changed) {
+        if (target.text === cleaned) {
           session.phase = 'failed';
           renderMessage(node, labels.unchanged, 'info');
           setButtons(node, [{ label: '好的 (Esc)', action: 'reject', onClick: () => { reject('user'); } }]);
@@ -848,13 +1002,20 @@ export function installSelectionRewrite(options = {}) {
         }
         session.phase = 'ready';
         session.result = cleaned;
-        renderDiff(node, summary);
+        const separate = options.canSeparateAt
+          ? offset => options.canSeparateAt(view(), target.from + offset)
+          : undefined;
+        const plan = planRewrite(target.text, cleaned, separate);
+        session.plan = plan;
+        session.included = Array(plan.groups).fill(true);
+        renderDiff(node, session);
         setButtons(node, [
           { label: labels.reject, action: 'reject', onClick: () => { reject('user'); } },
           { label: labels.accept, action: 'accept', primary: true, onClick: () => { accept(); } },
         ]);
         focusDefault();
-        emit('ready', { id, deleteChars: summary.deleteChars, insertChars: summary.insertChars });
+        queuePosition();
+        emit('ready', { id, deleteChars: plan.deleteChars, insertChars: plan.insertChars });
       })
       .catch((error) => {
         if (!session || session.id !== id) return;
@@ -890,7 +1051,7 @@ export function installSelectionRewrite(options = {}) {
       captureTarget, targetStillValid, liveRange,
       segmentWords, wordDiff, diffSummary, cleanReply, buildRequest, buildMessages,
       hostTransport,
-      peek: () => ({ session, panel, anchor: anchorEl }),
+      peek: () => ({ session, panel }),
       dispose() { if (session) reject('dispose'); uninstall(); stopWatch(); },
     },
   };

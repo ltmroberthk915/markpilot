@@ -20,3 +20,19 @@ test('public viewport budget retains upstream default and finite 300..1000 bound
   assert.equal(EditorState.create({extensions:[field.of(input)]}).facet(field),expected);
  }
 });
+
+test('a short decorated heading never sets the estimated height of ordinary lines',()=>{
+ const viewSource=builder.generate().text;
+ const start=viewSource.indexOf('    measureTextSize() {');
+ const end=viewSource.indexOf('    computeBlockGapDeco()',start);
+ assert(start>0 && end>start);
+ const base={class:'cm-line'};
+ const line=(attrs,height)=>({
+  attrs,length:4,isLine:()=>true,dom:{getBoundingClientRect:()=>({height})},
+  children:[{text:'Text',isText:()=>true,dom:{width:28,height:16}}]
+ });
+ const measure=new Function('lineBaseAttrs','clientRectsFor','return ({'+viewSource.slice(start,end)+'}).measureTextSize;')(base,dom=>[dom]);
+ const tiles=[line({class:'cm-line mp-h1'},48),line(base,25)];
+ const sample=measure.call({tile:{blockTiles(scan){for(const tile of tiles){const result=scan(tile);if(result)return result;}}}});
+ assert.deepEqual(sample,{lineHeight:25,charWidth:7,textHeight:16});
+});

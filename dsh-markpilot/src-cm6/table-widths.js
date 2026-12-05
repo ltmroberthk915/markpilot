@@ -2,7 +2,11 @@
 const groupsByView = new WeakMap();
 const fontProps = ['font','fontKerning','fontFeatureSettings','fontVariant','letterSpacing','wordSpacing','whiteSpace','wordBreak','overflowWrap','lineBreak','textIndent','textTransform','boxSizing','webkitLineBreak','tabSize'];
 const parityProps = [...fontProps, 'display','paddingTop','paddingRight','paddingBottom','paddingLeft','borderTopWidth','borderRightWidth','borderBottomWidth','borderLeftWidth','marginTop','marginRight','marginBottom','marginLeft','hyphens','tabSize','tableLayout','borderCollapse','borderSpacing','verticalAlign','position','float','writingMode','direction','minWidth','maxWidth'];
-const allowed = new Set(['STRONG','EM','B','I','CODE','A','S','U']);
+// Keep the fast eligibility check and the read-phase recheck on one DOM whitelist.
+const unsupportedCell = ':is(th,td).mp-cell-editing, :is(th,td) :not(strong,em,b,i,code,a,s,u,span[data-mp-text-from])';
+function supportsWidthTrial(table) {
+  return !!table.querySelector('th,td') && !table.querySelector(unsupportedCell);
+}
 const finite = value => Number.isFinite(value) && value > 0;
 function registry(view) {
   let groups = groupsByView.get(view);
@@ -28,7 +32,13 @@ function current(group, token) {
   return true;
 }
 function apply(group, vector, fallback = false) {
-  for (const m of (fallback ? liveMembers(group) : members(group))) m.apply(vector);
+  for (const member of (fallback ? liveMembers(group) : members(group))) {
+    const prior = member.applied;
+    if (prior && prior.width === group.avail && prior.generation === group.generation &&
+        prior.vector.length === vector.length && prior.vector.every((v, i) => v === vector[i])) continue;
+    member.apply(vector);
+    member.applied = { width: group.avail, generation: group.generation, vector };
+  }
 }
 export function cachedTableWidths(view,key,signature,width,generation,active) {
   const g=groupsByView.get(view)?.get(key), c=g?.current;
@@ -48,10 +58,12 @@ export function registerTableWidths(view, options) {
   }
   if(g.current && g.current.signature!==options.signature && !options.active()) g.current=null;
   const member={...options,group:g};
+  // A read already in flight may retain the displaced row DOM. Queued frames read the live group.
+  if(g.members.has(member.ordinal) && g.pending) abort(g);
   g.members.set(member.ordinal,member);
   return {
     fit(width,generation,baseline) {
-      if(!finite(width) || !member.valid() || map.get(g.key)!==g) return false;
+      if(!finite(width) || g.members.get(member.ordinal)!==member || !member.valid() || map.get(g.key)!==g) return false;
       const source=member.source();
       if(source!==g.signature) { abort(g); g.signature=source; g.attempted=null; }
       if(g.avail!==width || g.generation!==generation) {
@@ -68,7 +80,8 @@ export function registerTableWidths(view, options) {
       return true;
     },
     dispose() {
-      if(g.members.get(member.ordinal)===member) g.members.delete(member.ordinal);
+      if(g.members.get(member.ordinal)!==member) return;
+      g.members.delete(member.ordinal);
       if(g.pending || g.raf) abort(g);
     },
   };
@@ -79,6 +92,12 @@ function request(g) {
     g.raf=0;
     const token=g.token;
     if(!current(g,token) || document.fonts?.status==='loading') return;
+    // Unsupported rows can be recognized before asking CM for a layout frame.
+    // Retain the normal result for this exact source/width/generation.
+    if(members(g).some(member => !supportsWidthTrial(member.table))) {
+      finish(g,token);
+      return;
+    }
     g.pending=true;
     g.view.requestMeasure({
       key:g,
@@ -167,10 +186,8 @@ function sameLayoutStyles(data,clones) {
 function readRows(g) {
   const rows=members(g), scales=[], widths=[], padding=[], html=[];
   for(const m of rows) {
-    if(parseFloat(getComputedStyle(m.table).width)!==g.avail) return null;
+    if(!supportsWidthTrial(m.table) || parseFloat(getComputedStyle(m.table).width)!==g.avail) return null;
     const cells=[...m.table.querySelectorAll('th,td')];
-    if(!cells.length || cells.some(cell=>cell.classList.contains('mp-cell-editing') ||
-        [...cell.querySelectorAll('*')].some(el=>!allowed.has(el.tagName) && !(el.tagName === 'SPAN' && el.hasAttribute('data-mp-text-from'))))) return null;
     const scale=m.table.getBoundingClientRect().width/g.avail;
     if(!finite(scale)) return null;
     scales.push(scale);

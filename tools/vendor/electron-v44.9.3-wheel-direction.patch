@@ -1,0 +1,268 @@
+diff --git a/patches/chromium/.patches b/patches/chromium/.patches
+index 4215d4a35f8abe92182da6e489e42813dd2aad15..683fc6275150c807b97b1881293075dc79c4d747 100644
+--- a/patches/chromium/.patches
++++ b/patches/chromium/.patches
+@@ -293,3 +293,4 @@
+ cherry-pick-2ec1ba2211a0.patch
+ cherry-pick-73c78a52d2b7.patch
+ cherry-pick-c0e830bdda6e.patch
++preserve_wheel_direction_changes.patch
+diff --git a/patches/chromium/preserve_wheel_direction_changes.patch b/patches/chromium/preserve_wheel_direction_changes.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7761111c37f0c0603ed958a97dda55c38e228f9
+--- /dev/null
++++ b/patches/chromium/preserve_wheel_direction_changes.patch
+@@ -0,0 +1,253 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: MarkPilot Runtime <markpilot-runtime@localhost>
++Date: Fri, 4 Dec 2026 00:00:00 +0000
++Subject: Keep wheel direction changes through input coalescing
++
++While a wheel ACK is outstanding Chromium can add a queued wheel to the
++incoming wheel even when their equal and opposite deltas cancel. A later
++batch of wheel-derived gesture updates can cancel at the compositor as well.
++Keep the boundary when either axis reverses. Continue merging same-direction
++updates and leave touchscreen pinch/scroll composition unchanged.
++
++Reevaluate this carry patch when the upstream wheel queue and Blink
++direction-change tests pass without it.
++
++diff --git a/components/input/mouse_wheel_event_queue_unittest.cc b/components/input/mouse_wheel_event_queue_unittest.cc
++index ed28ebb931c4f060cc92b1eacede210b7a8b7a77..27961e0cd14dd0608f525a7e8fbea7c3f1461736 100644
++--- a/components/input/mouse_wheel_event_queue_unittest.cc
+++++ b/components/input/mouse_wheel_event_queue_unittest.cc
++@@ -8,6 +8,7 @@
++ 
++ #include <memory>
++ #include <utility>
+++#include <vector>
++ 
++ #include "base/functional/callback_helpers.h"
++ #include "base/location.h"
++@@ -459,6 +460,63 @@
++   EXPECT_EQ(WebInputEvent::Type::kMouseWheel, acked_event().GetType());
++ }
++ 
+++TEST_F(MouseWheelEventQueueTest, ReversalWhileWaitingForWheelAck) {
+++  // Each CDP wheel starts a new phase. Packet 3 waits for an ACK while
+++  // packet 4 is queued and its opposite (packet 5) reaches that queue.
+++  for (int packet = 1; packet <= 8; ++packet) {
+++    const float dy = packet <= 4 ? 180.f : -180.f;
+++    SendMouseWheel(kWheelScrollX, kWheelScrollY, kWheelScrollGlobalX,
+++                   kWheelScrollGlobalY, 0, dy, 0, true,
+++                   WebMouseWheelEvent::kPhaseBegan,
+++                   WebMouseWheelEvent::kPhaseNone);
+++    if (packet == 3 || packet == 4)
+++      continue;
+++    while (event_in_flight())
+++      SendMouseWheelEventAck(blink::mojom::InputEventResultState::kNotConsumed);
+++  }
+++
+++  std::vector<float> wheels;
+++  std::vector<float> gestures;
+++  for (const auto& event : all_sent_events()) {
+++    if (event->GetType() == WebInputEvent::Type::kMouseWheel) {
+++      wheels.push_back(static_cast<const WebMouseWheelEvent&>(*event).delta_y);
+++    } else if (event->GetType() == WebInputEvent::Type::kGestureScrollUpdate) {
+++      const auto& gesture = static_cast<const WebGestureEvent&>(*event);
+++      EXPECT_EQ(blink::WebGestureDevice::kTouchpad, gesture.SourceDevice());
+++      gestures.push_back(gesture.data.scroll_update.delta_y);
+++    }
+++  }
+++  const std::vector<float> expected = {180, 180, 180, 180,
+++                                       -180, -180, -180, -180};
+++  EXPECT_EQ(expected, wheels);
+++  EXPECT_EQ(expected, gestures);
+++}
+++
+++TEST_F(MouseWheelEventQueueTest, SameDirectionStillCoalescesWhileWaiting) {
+++  auto send = [&](float dy) {
+++    SendMouseWheel(kWheelScrollX, kWheelScrollY, kWheelScrollGlobalX,
+++                   kWheelScrollGlobalY, 0, dy, 0, false,
+++                   WebMouseWheelEvent::kPhaseChanged,
+++                   WebMouseWheelEvent::kPhaseNone, true);
+++  };
+++  // Normal Windows wheel phases can queue behind an outstanding first ACK.
+++  SendMouseWheel(kWheelScrollX, kWheelScrollY, kWheelScrollGlobalX,
+++                 kWheelScrollGlobalY, 0, 180, 0, false,
+++                 WebMouseWheelEvent::kPhaseBegan, WebMouseWheelEvent::kPhaseNone,
+++                 true);
+++  send(180);
+++  send(60);
+++  send(-120);
+++  ASSERT_EQ(2u, queued_event_count());
+++  while (event_in_flight())
+++    SendMouseWheelEventAck(blink::mojom::InputEventResultState::kConsumed);
+++  ASSERT_EQ(3u, all_sent_events().size());
+++  EXPECT_EQ(240, static_cast<const WebMouseWheelEvent&>(*sent_input_event(1))
+++                     .delta_y);
+++  EXPECT_EQ(-120, static_cast<const WebMouseWheelEvent&>(*sent_input_event(2))
+++                      .delta_y);
+++}
+++
++ TEST_F(MouseWheelEventQueueTest, GestureSending) {
++   GestureSendingTest(false);
++ }
++diff --git a/third_party/blink/common/BUILD.gn b/third_party/blink/common/BUILD.gn
++index 8da7aacae01d2fc0aa073a2c8ddf77160fc07bc8..a768e001341747380f9d42990f812f7963779118 100644
++--- a/third_party/blink/common/BUILD.gn
+++++ b/third_party/blink/common/BUILD.gn
++@@ -172,6 +172,7 @@
++     "indexeddb/indexeddb_key_path.cc",
++     "indexeddb/indexeddb_key_range.cc",
++     "indexeddb/indexeddb_metadata.cc",
+++    "input/scroll_delta_direction.h",
++     "input/synthetic_web_input_event_builders.cc",
++     "input/web_coalesced_input_event.cc",
++     "input/web_coalesced_input_event_mojom_traits.cc",
++diff --git a/third_party/blink/common/input/scroll_delta_direction.h b/third_party/blink/common/input/scroll_delta_direction.h
++new file mode 100644
++index 0000000000000000000000000000000000000000..9cee84ec0456f1993ff510a4a34fe2b6dedf349a
++--- /dev/null
+++++ b/third_party/blink/common/input/scroll_delta_direction.h
++@@ -0,0 +1,17 @@
+++// Copyright 2026 The Chromium Authors
+++// Use of this source code is governed by a BSD-style license that can be
+++// found in the LICENSE file.
+++
+++#ifndef THIRD_PARTY_BLINK_COMMON_INPUT_SCROLL_DELTA_DIRECTION_H_
+++#define THIRD_PARTY_BLINK_COMMON_INPUT_SCROLL_DELTA_DIRECTION_H_
+++
+++namespace blink {
+++
+++// A zero delta on an inactive axis does not interrupt scrolling on the other.
+++constexpr bool ScrollDeltaReverses(float previous, float incoming) {
+++  return (previous > 0 && incoming < 0) || (previous < 0 && incoming > 0);
+++}
+++
+++}  // namespace blink
+++
+++#endif  // THIRD_PARTY_BLINK_COMMON_INPUT_SCROLL_DELTA_DIRECTION_H_
++diff --git a/third_party/blink/common/input/web_gesture_event.cc b/third_party/blink/common/input/web_gesture_event.cc
++index d4fed10fb6c92beb51fe8d639f27ccdf23e4bcd1..3d4afa2f444a2b203bb4501ae400c1a72af607b0 100644
++--- a/third_party/blink/common/input/web_gesture_event.cc
+++++ b/third_party/blink/common/input/web_gesture_event.cc
++@@ -7,6 +7,7 @@
++ #include <limits>
++ 
++ #include "base/logging.h"
+++#include "third_party/blink/common/input/scroll_delta_direction.h"
++ #include "ui/gfx/geometry/transform.h"
++ 
++ namespace blink {
++@@ -60,8 +61,21 @@
++       GetModifiers() != gesture_event.GetModifiers())
++     return false;
++ 
++-  if (GetType() == WebInputEvent::Type::kGestureScrollUpdate)
+++  if (GetType() == WebInputEvent::Type::kGestureScrollUpdate) {
+++    // MouseWheelEventQueue emits its scroll updates as touchpad gestures.
+++    // Keep an axis's reversal intact when the compositor drains a batch.
+++    if (SourceDevice() == WebGestureDevice::kTouchpad) {
+++      const auto& previous = data.scroll_update;
+++      const auto& incoming = gesture_event.data.scroll_update;
+++      return !ScrollDeltaReverses(previous.delta_x, incoming.delta_x) &&
+++             !ScrollDeltaReverses(previous.delta_y, incoming.delta_y) &&
+++             !ScrollDeltaReverses(previous.delta_x_unconstrained,
+++                                  incoming.delta_x_unconstrained) &&
+++             !ScrollDeltaReverses(previous.delta_y_unconstrained,
+++                                  incoming.delta_y_unconstrained);
+++    }
++     return true;
+++  }
++ 
++   // GesturePinchUpdate scales can be combined only if they share a focal point,
++   // e.g., with double-tap drag zoom.
++diff --git a/third_party/blink/common/input/web_input_event_unittest.cc b/third_party/blink/common/input/web_input_event_unittest.cc
++index 5f1fac3a183556f341bbd8a203471f15c7d7ab52..92474c75ae4aef39ecc1ebe9cc1c958b80eb8d6a 100644
++--- a/third_party/blink/common/input/web_input_event_unittest.cc
+++++ b/third_party/blink/common/input/web_input_event_unittest.cc
++@@ -107,6 +107,67 @@
++   EXPECT_EQ(WebMouseWheelEvent::kPhaseBegan, coalesced_event.phase);
++   EXPECT_EQ(7, coalesced_event.delta_x);
++   EXPECT_EQ(9, coalesced_event.delta_y);
+++}
+++
+++TEST(WebInputEventTest, MouseWheelDirectionChanges) {
+++  WebMouseWheelEvent previous(WebInputEvent::Type::kMouseWheel,
+++                              WebInputEvent::kNoModifiers,
+++                              WebInputEvent::GetStaticTimeStampForTests());
+++  previous.delta_x = 12;
+++  previous.delta_y = -180;
+++  WebMouseWheelEvent incoming = previous;
+++  EXPECT_TRUE(previous.CanCoalesce(incoming));
+++
+++  incoming.delta_x = -1;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++  incoming.delta_x = 0;
+++  incoming.delta_y = 60;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++  incoming.delta_y = -0.0f;
+++  EXPECT_TRUE(previous.CanCoalesce(incoming));
+++
+++  previous.has_synthetic_phase = incoming.has_synthetic_phase = true;
+++  previous.phase = WebMouseWheelEvent::kPhaseBegan;
+++  incoming.phase = WebMouseWheelEvent::kPhaseChanged;
+++  incoming.delta_y = -90;
+++  EXPECT_TRUE(previous.CanCoalesce(incoming));
+++  incoming.delta_y = 180;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++  incoming.delta_y = 0;
+++  incoming.phase = WebMouseWheelEvent::kPhaseEnded;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++}
+++
+++TEST(WebInputEventTest, TouchpadScrollUpdateDirectionChanges) {
+++  WebGestureEvent previous(WebInputEvent::Type::kGestureScrollUpdate,
+++                           WebInputEvent::kNoModifiers,
+++                           WebInputEvent::GetStaticTimeStampForTests(),
+++                           WebGestureDevice::kTouchpad);
+++  previous.data.scroll_update.delta_y = 180;
+++  previous.data.scroll_update.delta_y_unconstrained = 180;
+++  WebGestureEvent incoming = previous;
+++  EXPECT_TRUE(previous.CanCoalesce(incoming));
+++  incoming.data.scroll_update.delta_y = -180;
+++  incoming.data.scroll_update.delta_y_unconstrained = -180;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++  EXPECT_FALSE(WebGestureEvent::IsCompatibleScrollorPinch(incoming, previous));
+++
+++  // Railing can zero the exposed X axis while the original input reverses.
+++  incoming = previous;
+++  previous.data.scroll_update.delta_x_unconstrained = 7;
+++  incoming.data.scroll_update.delta_x_unconstrained = -3;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++  incoming.data.scroll_update.delta_x_unconstrained = 0;
+++  EXPECT_TRUE(previous.CanCoalesce(incoming));
+++  previous.data.scroll_update.delta_x = -5;
+++  incoming.data.scroll_update.delta_x = 4;
+++  EXPECT_FALSE(previous.CanCoalesce(incoming));
+++
+++  // Touchscreen scroll/pinch composition retains its existing behavior.
+++  previous.SetSourceDevice(WebGestureDevice::kTouchscreen);
+++  incoming.SetSourceDevice(WebGestureDevice::kTouchscreen);
+++  EXPECT_TRUE(previous.CanCoalesce(incoming));
+++  EXPECT_TRUE(WebGestureEvent::IsCompatibleScrollorPinch(incoming, previous));
++ }
++ 
++ TEST(WebInputEventTest, WebGestureEventCoalescing) {
++diff --git a/third_party/blink/common/input/web_mouse_wheel_event.cc b/third_party/blink/common/input/web_mouse_wheel_event.cc
++index 9c5ab493d0cfe67088443566a992d0eb5bd93306..12932b8204eebd1a4b5464c24ba21dda47547b3d 100644
++--- a/third_party/blink/common/input/web_mouse_wheel_event.cc
+++++ b/third_party/blink/common/input/web_mouse_wheel_event.cc
++@@ -5,6 +5,7 @@
++ #include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
++ 
++ #include "build/build_config.h"
+++#include "third_party/blink/common/input/scroll_delta_direction.h"
++ 
++ namespace blink {
++ 
++@@ -34,6 +35,8 @@
++ 
++   return GetModifiers() == mouse_wheel_event.GetModifiers() &&
++          delta_units == mouse_wheel_event.delta_units &&
+++         !ScrollDeltaReverses(delta_x, mouse_wheel_event.delta_x) &&
+++         !ScrollDeltaReverses(delta_y, mouse_wheel_event.delta_y) &&
++          HaveConsistentPhase(mouse_wheel_event);
++ }
++ 

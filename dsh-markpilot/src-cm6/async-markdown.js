@@ -5,13 +5,19 @@ import { markdownKeymap } from '@codemirror/lang-markdown';
 import { defaultKeymap, cursorGroupLeft, cursorGroupRight, deleteGroupBackward, deleteGroupForward } from '@codemirror/commands';
 import { foldKeymap } from '@codemirror/language';
 import { completionKeymap } from '@codemirror/autocomplete';
-import { Tree, TreeBuffer, NodeProp, TreeFragment, Parser } from '@lezer/common';
+import { Tree, TreeBuffer, NodeProp, TreeFragment, Parser, IterMode, parseMixed } from '@lezer/common';
 import { codeBlockAt } from './markdown-context.js';
 import { frontMatterOf } from './frontmatter.js';
-import { createRawTreeCodec, createReadyPartial, copyPendingPrefix } from './worker-tree-codec.js';
+import { createRawTreeCodec, createReadyPartial, copyPendingPrefix, pendingPrefixStop } from './worker-tree-codec.js';
+import { staticMixedSnapshot } from './static-mixed-snapshot.js';
+import { openingWheelPublication } from './opening-wheel-publication.js';
 
 export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
   const codec = createRawTreeCodec({ Tree, TreeBuffer, NodeProp });
+  const forkStaticTree = staticMixedSnapshot({ Tree, TreeBuffer, TreeFragment, nodeSet: base.parser.nodeSet });
+  // The Markdown parser constructs its wrappers synchronously. Pair this exact
+  // input with its private tree only while constructing the known static wrapper.
+  const readyMixedInputs = new WeakMap();
   const documentType = base.parser.nodeSet.types.find(type => type.name === 'Document');
   let revision = 0, armedDoc = null, armTimer = null;
   const markers = /^[ \t]*(?:>|[-+*][ \t]|\d+[.)][ \t])/m;
@@ -42,7 +48,7 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
   const parser = base.parser.configure({ wrap(inner, input, fragments, ranges) {
     const pending = ParseContext.get()?.state.field(field, false);
     if (!pending || ranges.length !== 1 || ranges[0].from !== 0 || ranges[0].to !== input.length || pending.doc.length !== input.length) return inner;
-    if (pending.status === 'ready') return createReadyPartial({ wire: pending.wire, nodeSet: base.parser.nodeSet, codec, inputLength: input.length });
+    if (pending.status === 'ready') return createReadyPartial({ wire: pending.wire, nodeSet: base.parser.nodeSet, codec, inputLength: input.length, preparedTree: readyMixedInputs.get(input) });
     if (pending.status === 'pending' && !pending.forceNative && pending.changedFrom > 0 && pending.fragments.length) {
       // Keep raw unchanged prefix nodes without reparsing their text. Register
       // the suffix with the official promise-based skipping parser: a fixed
@@ -82,15 +88,19 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
   const plugin = ViewPlugin.fromClass(class {
     constructor(view) {
       this.view = view; this.worker = null; this.current = null; this.mirror = null; this.failed = false; this.closed = false; this.timer = null;
-      this.send(view.state.field(field), null, null);
+      const initial = view.state.field(field);
+      this.opening = initial ? openingWheelPublication(view) : null;
+      this.send(initial, null, null);
     }
     update(u) { if (u.docChanged) this.send(u.state.field(field), u.startState.field(field), u.changes); }
     fail(error) {
+      this.cancelOpening();
       counters.error = String(error?.message || error); this.failed = true;
       clearTimeout(this.timer); this.worker?.terminate(); this.worker = null; this.mirror = null;
       if (this.current?.status === 'pending') { this.current.status = 'failed'; this.current.settle(); }
     }
     send(next, before, changes) {
+      if (this.current) this.cancelOpening();
       if (this.current?.status === 'pending') { this.current.status = 'stale'; this.current.settle(); }
       this.current = next; clearTimeout(this.timer);
       if (!next) { this.worker?.terminate(); this.worker = null; this.mirror = null; return; }
@@ -111,10 +121,21 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
               const raw = codec.decode(data.wire, base.parser.nodeSet);
               current.fragments = TreeFragment.addTree(raw);
               current.wire = data.wire; current.status = 'ready'; clearTimeout(this.timer);
-              counters.completed++; current.settle();
+              counters.completed++;
               // CM6 normally stops beyond the viewport. The Worker already did
               // the full parse, so publish that complete tree through the public API.
-              forceParsing(this.view, current.doc.length, 20);
+              if (!this.opening) {
+                current.settle();
+                forceParsing(this.view, current.doc.length, 20);
+                return;
+              }
+              current.flushOpening = this.opening.flush;
+              this.opening.publish(() => {
+                this.opening = null; current.flushOpening = null; current.settle();
+                if (this.closed || this.current !== current || this.view.state.doc !== current.doc) return;
+                try { forceParsing(this.view, current.doc.length, 20); }
+                catch (error) { this.fail(error); }
+              });
             } catch (error) { this.fail(error); }
           };
         }
@@ -132,7 +153,16 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
         this.timer = setTimeout(() => this.fail(Error('Markdown Worker did not finish')), 15000);
       } catch (error) { this.fail(error); }
     }
+    cancelOpening() {
+      if (!this.opening) return;
+      this.opening.cancel(); this.opening = null;
+      if (this.current?.flushOpening) {
+        this.current.flushOpening = null;
+        this.current.settle();
+      }
+    }
     destroy() {
+      this.cancelOpening();
       this.closed = true; clearTimeout(this.timer); this.worker?.terminate(); this.worker = null;
       clearTimeout(armTimer); armedDoc = null;
       if (this.current?.status === 'pending') { this.current.status = 'stale'; this.current.settle(); }
@@ -140,6 +170,7 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
   });
   const ensureForCommand = view => {
     const value = view.state.field(field, false);
+    value?.flushOpening?.();
     if (!value || syntaxTreeAvailable(view.state)) return;
     if (value.status !== 'ready') { value.forceNative = true; counters.commandFallback++; }
     forceParsing(view, view.state.doc.length, 1000);
@@ -197,7 +228,22 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
   } });
   return {
     language: new Language(base.data, parser, [], base.name), extension: [field, plugin, nativeKeys, syntaxKeys, completionGuard, guardedInput, guardedPaste],
-    withMixedSupport(support) {
+    withMixedSupport(support, reusePublishedPrefix = false, { staticCodeHTML = false } = {}) {
+      // Bounded by reachability of the exact validated Worker snapshot.
+      const publishedByRaw = new WeakMap();
+      const stoppedShell = parseMixed(() => null);
+      function markStoppedPrefix(tree, at, input, ranges) {
+        // Official mixed parsers publish their own private stopped-region
+        // property on the root. Generate it on an empty shell in constant
+        // work; the retained children all end before or at the requested stop.
+        const blank = new Tree(tree.type, [], [], tree.length);
+        const base = { parsedPos: 0, stoppedAt: null,
+          advance() { this.parsedPos = tree.length; return blank; },
+          stopAt(pos) { this.stoppedAt = pos; } };
+        const shell = stoppedShell(base, input, [], ranges);
+        shell.stopAt(at);
+        return new Tree(tree.type, tree.children, tree.positions, tree.length, shell.advance().propValues);
+      }
       const language = support.language;
       const outer = new class extends Parser {
         createParse(input, fragments, ranges) {
@@ -212,26 +258,108 @@ export function createAsyncMarkdown(base, { threshold = 128 * 1024 } = {}) {
               return (first?.name === 'FrontMatter' ? first.to : undefined) !== end;
             })) fragments = [];
           }
-          if (current && current.doc === context.state.doc && !current.forceNative &&
+          const snapshot = current && current.doc === context.state.doc && !current.forceNative &&
               (current.status === 'pending' || current.status === 'ready') &&
               current.doc.length === input.length && ranges.length === 1 &&
-              ranges[0].from === 0 && ranges[0].to === input.length) {
-            // Worker snapshots contain independent nodes, so MixedParse cannot
-            // reuse their identity. Its old-fragment lookup is quadratic for a
-            // wide table. Keep fragments only when they carry actual nested
-            // language mounts, which can still be reused by position/parser.
-            const stack = fragments.map(f => f.tree), seen = new Set();
-            let mounted = false;
-            while (stack.length && !mounted) {
-              const tree = stack.pop();
-              if (!(tree instanceof Tree) || seen.has(tree)) continue;
-              seen.add(tree);
-              mounted = !!tree.prop(NodeProp.mounted);
-              if (!mounted) for (const child of tree.children) stack.push(child);
+              ranges[0].from === 0 && ranges[0].to === input.length;
+          const parseNormally = () => {
+            if (snapshot) {
+              // Worker snapshots contain independent nodes, so MixedParse cannot
+              // reuse their identity. Its old-fragment lookup is quadratic for a
+              // wide table. Keep fragments only when they carry actual nested
+              // language mounts, which can still be reused by position/parser.
+              const stack = fragments.map(f => f.tree), seen = new Set();
+              let mounted = false;
+              while (stack.length && !mounted) {
+                const tree = stack.pop();
+                if (!(tree instanceof Tree) || seen.has(tree)) continue;
+                seen.add(tree);
+                mounted = !!tree.prop(NodeProp.mounted);
+                if (!mounted) for (const child of tree.children) stack.push(child);
+              }
+              if (!mounted) {
+                fragments = [];
+                if (staticCodeHTML && current.status === 'ready' && current.fragments[0]?.tree) {
+                  const prepared = forkStaticTree(current.fragments[0].tree);
+                  if (prepared) {
+                    readyMixedInputs.set(input, prepared.tree);
+                    try { return language.parser.startParse(input, prepared.fragments, ranges); }
+                    finally { readyMixedInputs.delete(input); }
+                  }
+                }
+              }
             }
-            if (!mounted) fragments = [];
+            return language.parser.startParse(input, fragments, ranges);
+          };
+          const raw = reusePublishedPrefix && snapshot && current.fragments[0]?.tree;
+          const source = raw && current.status === 'pending' && current.changedFrom > 0 && publishedByRaw.get(raw);
+          if (source?.context) {
+            // ParseContext publishes the fragment after PartialParse.advance
+            // returns. Confirm its valid coverage before the first reader.
+            const cx = source.context, fragment = cx.fragments[0];
+            source.valid = cx.tree === source.tree && fragment?.tree === source.tree && fragment.from === 0 &&
+              fragment.to === (source.stop ?? source.tree.length) && fragment.offset === 0 && !fragment.openStart &&
+              (source.stop != null || !fragment.openEnd) &&
+              !cx.tempSkipped.length && !cx.skipped.length;
+            source.context = null;
           }
-          return language.parser.startParse(input, fragments, ranges);
+          if (source?.valid) {
+            const prefix = copyPendingPrefix({ fragments: current.fragments, changedFrom: current.changedFrom,
+              inputLength: input.length, documentType, Tree, TreeBuffer, publishedTree: source.tree, publishedStop: source.stop,
+              viewport: context.viewport, ignoreMounts: IterMode.IgnoreMounts | IterMode.IgnoreOverlays, mountedProp: NodeProp.mounted });
+            if (prefix?.stop) {
+              const skip = ParseContext.getSkippingParser(current.promise).startParse(input, [], [{ from: prefix.stop, to: input.length }]);
+              let fallback = null, done = false, bounded = null, result = prefix.tree;
+              return {
+                get parsedPos() { return fallback ? fallback.parsedPos : done ? input.length : 0; },
+                get stoppedAt() { return fallback?.stoppedAt ?? bounded; },
+                stopAt(pos) {
+                  if (!fallback && pos >= prefix.stop) bounded = pos;
+                  else (fallback ||= parseNormally()).stopAt(pos);
+                },
+                advance() {
+                  if (fallback) return fallback.advance();
+                  if (!done) {
+                    skip.advance(); counters.prefixFallback++; done = true;
+                    if (bounded != null) result = markStoppedPrefix(prefix.tree, bounded, input, ranges);
+                  }
+                  return result;
+                },
+              };
+            }
+          }
+          const parse = parseNormally();
+          if (!raw) return parse;
+          const ready = current.status === 'ready', scheduled = context.scheduleOn;
+          // The official pending parser has already done all nested work for
+          // its exact prefix. Record that work when the only skip and promise
+          // are the Worker suffix, including when no complete ready tree exists.
+          const stop = !ready && (!source?.valid || source.stop != null) && !scheduled &&
+            !context.tempSkipped.length && !context.skipped.length
+            ? pendingPrefixStop(current.fragments[0], current.changedFrom, input.length) : 0;
+          if (!ready && !stop) return parse;
+          let fullRun = true;
+          return {
+            get parsedPos() { return parse.parsedPos; },
+            get stoppedAt() { return parse.stoppedAt; },
+            stopAt(pos) { parse.stopAt(pos); },
+            advance() {
+              const result = parse.advance();
+              if (ready) {
+                fullRun &&= context.viewport.from === 0 && context.viewport.to >= input.length &&
+                  !context.tempSkipped.length && !context.skipped.length && context.scheduleOn === scheduled;
+                if (result && fullRun && parse.stoppedAt == null && result.length === input.length)
+                  publishedByRaw.set(raw, {tree: result, context, valid: false});
+              } else {
+                const gaps = context.tempSkipped;
+                fullRun &&= gaps.length === 1 && gaps[0].from === stop && gaps[0].to === input.length &&
+                  !context.skipped.length && context.scheduleOn === current.promise;
+                if (result && fullRun && (parse.stoppedAt == null || parse.stoppedAt >= stop) && result.length === input.length)
+                  publishedByRaw.set(raw, {tree: result, context, valid: false, stop});
+              }
+              return result;
+            },
+          };
         }
       };
       return new LanguageSupport(new Language(language.data, outer, [], language.name), support.support);

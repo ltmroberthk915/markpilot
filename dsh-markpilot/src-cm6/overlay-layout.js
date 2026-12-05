@@ -32,29 +32,65 @@ export function previewFrame(options) {
   return cover;
 }
 export const overlap = (a,b) => a.left<b.right&&a.right>b.left&&a.top<b.bottom&&a.bottom>b.top;
-const controls = [['.mp-toolbar',4],['.mp-pop,.mp-dialog,.cm-search,#mp-banner',3],['.mp-complete,.mp-table-bar,.mp-cell-overlay',2]];
+const controlSelectors = [[4, ['.mp-toolbar']], [3, ['.mp-pop', '.mp-dialog', '.cm-search', '#mp-banner']],
+  [2, ['.mp-complete', '.mp-table-bar', '.mp-cell-overlay']]];
+const controlLists = new WeakMap();
 export function controlObstacles(view, priority = 1) {
-  const out=[];
-  for(const [selector,rank] of controls)if(rank>priority)for(const node of document.querySelectorAll(selector)){
-    const r=node.getBoundingClientRect();if(r.width>0&&r.height>0&&getComputedStyle(node).visibility!=='hidden')out.push(r);
+  const doc = view.dom.ownerDocument;
+  let groups = controlLists.get(doc);
+  if (!groups) {
+    // Native live collections track additions, removals and class changes.
+    groups = controlSelectors.map(([rank, selectors]) => [rank, selectors.map(selector =>
+      selector.startsWith('.') ? doc.getElementsByClassName(selector.slice(1)) : selector)]);
+    controlLists.set(doc, groups);
+  }
+  const out = [];
+  for (const [rank, lists] of groups) {
+    if (rank <= priority) continue;
+    let nodes = lists[0];
+    if (lists.length > 1) {
+      const matches = new Set();
+      for (const list of lists) {
+        const current = typeof list === 'string' ? doc.querySelectorAll(list) : list;
+        for (const node of current) matches.add(node);
+      }
+      nodes = [...matches].sort((a, b) => a.compareDocumentPosition(b) & 4 ? -1 : 1);
+    }
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0 && doc.defaultView.getComputedStyle(node).visibility !== 'hidden') out.push(rect);
+    }
   }
   return out;
 }
+const widgetSelector = '.mp-cm6-math,.mp-cm6-math-block,.mp-img,.mp-mermaid,.mp-table-wrap';
+const ignoreText = '.mp-inline-float,.mp-qmark,' + widgetSelector;
 export function textObstacles(view, bounds = null) {
-  const out=[],widgets='.mp-cm6-math,.mp-cm6-math-block,.mp-img,.mp-mermaid,.mp-table-wrap';
+  const out=[], doc=view.contentDOM.ownerDocument;
   const relevant=r=>r.width&&r.height&&(!bounds||overlap(r,bounds));
+  let range;
   // CM's direct children are rendered lines/blocks. Reject distant containers
   // before walking text or making Range rectangles; include intersecting blocks
   // even when their start is outside the candidate band.
   for(const root of view.contentDOM.children){
     if(bounds&&!relevant(root.getBoundingClientRect()))continue;
-    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);let node;
-    while((node=walker.nextNode())){
-      if(!node.nodeValue.trim()||node.parentElement.closest('.mp-inline-float,.mp-qmark,.mp-cm6-math,.mp-cm6-math-block,.mp-mermaid,.mp-table-wrap,.mp-img'))continue;
-      const range=document.createRange();range.selectNodeContents(node);
-      for(const r of range.getClientRects())if(relevant(r))out.push(r);
+    if (!root.closest(ignoreText)) {
+      // A rendered widget is measured below as one box. Its glyph descendants
+      // never contribute independent text obstacles.
+      const walker = root.firstElementChild ? doc.createTreeWalker(root,
+        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {acceptNode(node) {
+          if (node.nodeType === 3) return NodeFilter.FILTER_ACCEPT;
+          return node.matches(ignoreText) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        }}) : doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node; (node = walker.nextNode());) {
+        if (!node.nodeValue.trim()) continue;
+        range ??= doc.createRange();
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) if (relevant(rect)) out.push(rect);
+      }
     }
-    const blocks=[...(root.matches(widgets)?[root]:[]),...root.querySelectorAll(widgets)];
+    const blocks=root.matches(widgetSelector)?[root]:[];
+    if(root.firstElementChild)blocks.push(...root.querySelectorAll(widgetSelector));
     for(const node of blocks){if(node.closest('.mp-inline-float'))continue;const r=node.getBoundingClientRect();if(relevant(r))out.push(r);}
   }
   return out;

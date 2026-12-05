@@ -19,7 +19,14 @@ const pkg=JSON.parse(fs.readFileSync(path.join(engine,'package.json'),'utf8'));
 const versions={};for(const name of Object.keys({...pkg.dependencies,...pkg.devDependencies}))versions[name]=JSON.parse(fs.readFileSync(path.join(engine,'node_modules',name,'package.json'),'utf8')).version;
 const result={schema:1,at:new Date().toISOString(),node:process.version,sourceCommit:execFileSync('git',['rev-parse','HEAD'],{cwd:ROOT,encoding:'utf8'}).trim(),versions,built:{sha256:sha256(output),bytes:fs.statSync(output).size},checkedIn:{sha256:sha256(checked),bytes:fs.statSync(checked).size}};
 result.worker={built:{sha256:sha256(worker),bytes:fs.statSync(worker).size},checkedIn:{sha256:sha256(checkedWorker),bytes:fs.statSync(checkedWorker).size}};
-result.matches=result.built.sha256===result.checkedIn.sha256&&result.worker.built.sha256===result.worker.checkedIn.sha256;
+const fontWorkerSource=path.join(engine,'src-cm6/scroll-font-worker.js');
+const checkedFontWorker=path.join(ROOT,'MarkPilot-CM6/renderer/cm6/scroll-font-worker.js');
+result.scrollFontWorker={
+  source:{sha256:sha256(fontWorkerSource),bytes:fs.statSync(fontWorkerSource).size},
+  checkedIn:{sha256:sha256(checkedFontWorker),bytes:fs.statSync(checkedFontWorker).size}
+};
+result.matches=result.built.sha256===result.checkedIn.sha256&&result.worker.built.sha256===result.worker.checkedIn.sha256
+  &&result.scrollFontWorker.source.sha256===result.scrollFontWorker.checkedIn.sha256;
 const inputs=Object.keys(JSON.parse(fs.readFileSync(path.join(dir,'engine-inputs.json'),'utf8')).inputs);
 result.viewModules=inputs.filter(f=>/codemirror[\\/]view[\\/]dist[\\/]index\.js$|vendor[\\/]codemirror[\\/]view\.js$/.test(f));
 result.stateModules=inputs.filter(f=>/@codemirror[\\/]state[\\/]dist[\\/]index\.(?:js|cjs)$/.test(f));

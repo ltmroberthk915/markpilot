@@ -1,4 +1,4 @@
-import { ChangeSet, Text, Transaction, Annotation } from '@codemirror/state';
+import { ChangeSet, Transaction, Annotation } from '@codemirror/state';
 
 /* 可信远端标记：仅由本模块的 apply 通道（权威已入账的共享增量回放）打上。
  * 图片删除守卫等本地策略据此放行——源窗口已按完整选项确认过、authority 已收下这笔变更，
@@ -153,8 +153,7 @@ export function createLiveDocument({getView, composing, apply}) {
   function applyJoin(s) {
     const joined=s.joined;
     if (!joined || composing()) return;
-    const delta=difference(s.initial,joined.text);
-    if (!delta.empty) remote(s,delta);
+    if (s.initial !== joined.text) remote(s,difference(s.initial,joined.text));
     s.length=joined.text.length; s.version=joined.version;
     s.savedVersion=joined.savedVersion; s.diskHash=joined.diskHash;
     s.initial=null; s.joined=null;
@@ -207,8 +206,8 @@ export function createLiveDocument({getView, composing, apply}) {
       throw fatal('MP_LIVE_TRANSPORT','共享编辑通道不完整，已按单窗口模式继续。');
     const s=current={initial:initialText,transport,client:null,epoch:null,version:0,length:initialText.length,
       seq:0,pending:[],error:null,failures:0};
-    const view=getView(), doc=view.state.doc, base=Text.of(initialText.split('\n'));
-    if (!doc.eq(base)) s.pending.push({seq:++s.seq,delta:difference(initialText,doc.toString()),sent:false});
+    const currentText = getView().state.doc.toString();
+    if (currentText !== initialText) s.pending.push({seq:++s.seq,delta:difference(initialText,currentText),sent:false});
     s.ready=Promise.resolve().then(()=>transport.join()).then(j=>{
       if (j?.ok === false || !j?.client || typeof j.text !== 'string')
         throw Object.assign(new Error(j?.error || '无法加入共享编辑会话'), {code:j?.code});

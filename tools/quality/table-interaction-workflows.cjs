@@ -74,13 +74,13 @@ async function main() {
    const E0=TABLE('alpha bravo charlie delta echo foxtrot','KEEP'),{p}=await fresh(c.id,E0);await zoom(p,145);
    const b=await p.locator('.mp-row td[data-mp-col="0"]').first().boundingBox(),v=(await read(p)).scrollViewport;assert(b&&b.y>=v.top&&b.y+b.height<=v.bottom,'first drag starts in a visible untouched rendered cell');
    const start={x:b.x+55,y:b.y+b.height/2},end={x:b.x+210,y:start.y};await phase(p,'first-press-drag');await p.mouse.move(start.x,start.y);await p.mouse.down({clickCount:1});for(let n=1;n<=9;n++){await p.mouse.move(start.x+(end.x-start.x)*n/9,start.y);await sleep(25);}await p.mouse.up();await sleep(120);
-   let s=await capture(p,c,'first-drag-selected');assert(s.cellFocus&&s.owner.matched);assert.equal(s.text,E0);assert(Math.abs(s.domSelection.head-s.domSelection.anchor)>5,'first mouse press immediately selects several characters');const raw=E0.slice(s.cellFrom,s.cellTo);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,s.domSelection.anchor));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,s.domSelection.head));assert(s.events.filter(e=>e.phase==='first-press-drag'&&e.type==='mousedown'&&e.trusted).length===1,'no second click repairs first entry');
+   let s=await capture(p,c,'first-drag-selected');assert(s.cellFocus&&s.owner.matched);assert.equal(s.text,E0);assert(Math.abs(s.domSelection.head-s.domSelection.anchor)>5,'first mouse press immediately selects several characters');const raw=E0.slice(s.cellFrom,s.cellTo);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,s.domSelection.anchor,s.cellText));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,s.domSelection.head,s.cellText));assert(s.events.filter(e=>e.phase==='first-press-drag'&&e.type==='mousedown'&&e.trusted).length===1,'no second click repairs first entry');
    const lo=Math.min(s.selection.anchor,s.selection.head),hi=Math.max(s.selection.anchor,s.selection.head),E1=E0.slice(0,lo)+'Q'+E0.slice(hi);await insert(p,'Q',true);assert.equal((await read(p)).text,E1);await keys(p,'Control+z',true);assert.equal((await read(p)).text,E0);await keys(p,'Control+y',true);assert.equal((await read(p)).text,E1);
   });
   await check('cell-padding-shift-selection',async c=>{
    const E0=TABLE('alpha bravo charlie delta echo foxtrot','KEEP'),{p}=await fresh(c.id,E0);await zoom(p,145);await enter(p);await clickOffset(p,5);const before=await read(p);assert.deepEqual(before.domSelection,{anchor:5,head:5});
    const target=await p.evaluate(()=>{const td=document.querySelector('.mp-cell-editing'),r=td.getBoundingClientRect(),v=window.mpEngine._view().scrollDOM,s=v.getBoundingClientRect(),scale=s.height/v.offsetHeight,border=parseFloat(getComputedStyle(td).borderTopWidth)*scale;return{x:r.left+r.width*.65,y:r.top+Math.max(border+.5,2.5),r:r.toJSON(),border};});assert(target.y>target.r.top+target.border&&target.y<target.r.bottom,'strict inner top padding');await phase(p,'shift-padding');await p.keyboard.down('Shift');try{await p.mouse.click(target.x,target.y,{delay:65});}finally{await p.keyboard.up('Shift');}await sleep(120);
-   const s=await capture(p,c,'shift-padding-selected');assert(s.cellFocus&&s.owner.matched);assert.equal(s.text,E0);assert.equal(s.domSelection.anchor,5,'Shift click in same cell padding retains the native anchor');assert.notEqual(s.domSelection.head,5,'Shift click extends selection into the same source block');const raw=E0.slice(s.cellFrom,s.cellTo);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,5));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,s.domSelection.head));c.target=target;
+   const s=await capture(p,c,'shift-padding-selected');assert(s.cellFocus&&s.owner.matched);assert.equal(s.text,E0);assert.equal(s.domSelection.anchor,5,'Shift click in same cell padding retains the native anchor');assert.notEqual(s.domSelection.head,5,'Shift click extends selection into the same source block');const raw=E0.slice(s.cellFrom,s.cellTo);assert.equal(s.selection.anchor,s.cellFrom+fixtureMap(raw,5,s.cellText));assert.equal(s.selection.head,s.cellFrom+fixtureMap(raw,s.domSelection.head,s.cellText));c.target=target;
   });
   await check('cell-async-offset-fixture',async c=>{
    const E0=TABLE('alpha bravo charlie delta','KEEP'),prefix='Synthetic asynchronous external insertion\n\n',{p}=await fresh(c.id,E0);await enter(p);const before=await read(p);c.fixtureStimulus='Explicit delayed source transaction, not a claimed native clipboard entry; subsequent input and history use native keys.';
@@ -158,7 +158,7 @@ for (const z of [145, 300]) await check('cell-first-top-padding-' + z, async c =
     'the actual delivered pointer, after platform rounding, is still strictly inside top padding');
   assert(ruler.offset < ruler.length, 'this specific padding arm must discriminate native entry from default-to-end');
   assert.deepEqual(s.domSelection, { anchor: ruler.offset, head: ruler.offset }, 'initial padding caret matches independent caretRangeFromPoint');
-  const raw = E0.slice(ruler.from, ruler.to), at = ruler.from + fixtureMap(raw, ruler.offset);
+  const raw = E0.slice(ruler.from, ruler.to), at = ruler.from + fixtureMap(raw, ruler.offset, s.cellText);
   assert.deepEqual(s.selection, { anchor: at, head: at }, 'initial padding caret has exact independent raw mapping');
   await capture(p, c, 'first-padding-native-caret');
   await phase(p, 'padding-native-type'); await insert(p, 'P', true);
@@ -381,9 +381,9 @@ await check('stable-row-native-owner-and-history', async c => {
       q.cellTo === model.ranges[0][1];
   }, 'fifth retained row owns its exact current native editor');
   s = await read(p); assert.equal(s.text, E1);
-  assert.equal(s.cellText, E1.slice(...model.ranges[0]));
-  await keys(p, 'End', true); s = await read(p);
   const fifthVisible = visibleBounds(E1, model.ranges[0]);
+  assert.equal(s.cellText, E1.slice(fifthVisible.start, fifthVisible.end));
+  await keys(p, 'End', true); s = await read(p);
   assert.equal(s.selection.anchor, fifthVisible.end);
   assert.equal(s.selection.head, fifthVisible.end);
   const zAt = fifthVisible.end, E2 = E1.slice(0, zAt) + 'Z' + E1.slice(zAt);

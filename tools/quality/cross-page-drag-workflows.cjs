@@ -172,7 +172,7 @@ async function main() {
           const sr = bounds(shortened.selection), payload = spec.text.slice(sr.from, sr.to);
           assert(payload.length > 0); item.oracle.payloadSha256 = hash(Buffer.from(payload));
           item.stage = 'source-copy'; const poison = 'CROSS_PAGE_ARM_' + SEED + '_' + kind;
-          const ack = await p.evaluate(text => window.mpHost.writeClipboard({ text }), poison), armed = clipboard.verifyText(poison);
+          const ack = await p.evaluate(text => window.mpHost.writeClipboard({ text }, window.mpHost.beginClipboardIntent('copy')), poison), armed = clipboard.verifyText(poison);
           trace.push({ name: 'STA-poison-arm', ack, armed }); entry(ack?.ok && armed.matches, 'real poison clipboard arm');
           await p.evaluate(text => { window.__crossDrag.expected = text; }, payload); // Diagnostic comparison only.
           await press(p, 'Control+c'); const copied = await capture(p, file, trace, kind + '-05-copied'), read = clipboard.verifyText(payload);
