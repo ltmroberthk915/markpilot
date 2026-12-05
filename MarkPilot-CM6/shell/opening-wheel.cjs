@@ -13,6 +13,8 @@ function isEditor(url) {
 function attach(window) {
   let native;
   try { native = require('./native/opening-wheel.node'); } catch { return; }
+  if (typeof native.qualifyWorkerDirectory === 'function')
+    require('./native-worker-lease').setWorkerDirectoryQualifier(native.qualifyWorkerDirectory);
   const contents = window.webContents;
   let active;
 

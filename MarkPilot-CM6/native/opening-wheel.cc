@@ -207,12 +207,14 @@ napi_value Cancel(napi_env env,napi_callback_info info) {
   return Status(env,*gate);
 }
 }
+napi_value QualifyWorkerDirectory(napi_env, napi_callback_info);
 NAPI_MODULE_INIT() {
   napi_property_descriptor api[]={
     {"arm",nullptr,Arm,nullptr,nullptr,nullptr,napi_default,nullptr},
     {"step",nullptr,Step,nullptr,nullptr,nullptr,napi_default,nullptr},
-    {"cancel",nullptr,Cancel,nullptr,nullptr,nullptr,napi_default,nullptr}
+    {"cancel",nullptr,Cancel,nullptr,nullptr,nullptr,napi_default,nullptr},
+    {"qualifyWorkerDirectory",nullptr,QualifyWorkerDirectory,nullptr,nullptr,nullptr,napi_default,nullptr}
   };
-  if(napi_define_properties(env,exports,3,api)!=napi_ok)return nullptr;
+  if(napi_define_properties(env,exports,std::size(api),api)!=napi_ok)return nullptr;
   return exports;
 }

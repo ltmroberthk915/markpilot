@@ -19,12 +19,14 @@ function timestamp(file) {
 function buildOpeningWheel(root, options={}) {
   if (process.platform!=='win32') return;
   const source=path.join(root,'native','opening-wheel.cc');
+  const directorySource=path.join(root,'native','worker-directory.cc');
   const output=path.join(root,'shell','native','opening-wheel.node');
   const proof=output+'.build.json';
   let prior;
   if (fs.existsSync(proof)) prior=JSON.parse(fs.readFileSync(proof,'utf8'));
   const sourceHash=hash(source);
-  const current=prior && fs.existsSync(output) && prior.source===sourceHash && prior.binary===hash(output);
+  const directoryHash=hash(directorySource);
+  const current=prior && fs.existsSync(output) && prior.source===sourceHash && prior.directorySource===directoryHash && prior.binary===hash(output);
   if (current && !options.verify) return {reused:true,sha256:prior.binary};
   const enginePath=options.engine || process.env.MARKPILOT_ELECTRON_SOURCE;
   if (!enginePath) throw new Error('Rebuilding the Windows opening-input module requires MARKPILOT_ELECTRON_SOURCE pointing to the configured Electron source tree.');
@@ -47,7 +49,8 @@ function buildOpeningWheel(root, options={}) {
   }
   const scratch=fs.mkdtempSync(path.join(release,'mp-opening-'));
   environment.TEMP=environment.TMP=scratch;
-  const api=[...new Set([...fs.readFileSync(source,'utf8').matchAll(/\b(napi_[a-z0-9_]+)\s*\(/g)].map(match=>match[1]))].sort();
+  const nativeSource=[source,directorySource].map(file=>fs.readFileSync(file,'utf8')).join('\n');
+  const api=[...new Set([...nativeSource.matchAll(/\b(napi_[a-z0-9_]+)\s*\(/g)].map(match=>match[1]))].sort();
   let fixedTime=0;
   if (sourceHash===firstSource) fixedTime=firstTimestamp;
   else if (current) fixedTime=timestamp(output);
@@ -56,18 +59,21 @@ function buildOpeningWheel(root, options={}) {
   try {
     fs.writeFileSync(path.join(scratch,'node.def'),'LIBRARY node.exe\nEXPORTS\n'+api.join('\n')+'\n','ascii');
     run(link,['/lib','/nologo','/machine:x64','/def:node.def','/out:node.lib']);
-    run(cc,['/nologo','/c','/O2','/MT','/W4','/WX','/std:c++17','/EHsc','/DBUILDING_NODE_EXTENSION',
-      '/DNAPI_VERSION=8','/I'+path.join(node,'src'),'/Fo:opening-wheel.obj',source]);
+    const compile=['/nologo','/c','/O2','/MT','/W4','/WX','/std:c++17','/EHsc','/DBUILDING_NODE_EXTENSION',
+      '/DNAPI_VERSION=8','/I'+path.join(node,'src')];
+    run(cc,[...compile,'/Fo:opening-wheel.obj',source]);
+    run(cc,[...compile,'/Fo:worker-directory.obj',directorySource]);
     run(cc,['/nologo','/c','/O2','/MT','/std:c++17','/DHOST_BINARY="node.exe"','/Fo:host-hook.obj',hook]);
     run(link,['/nologo','/dll','/machine:x64','/incremental:no','/opt:ref','/opt:icf','/dynamicbase','/nxcompat',
       '/timestamp:'+fixedTime,'/delayload:node.exe','/out:opening-wheel.node','opening-wheel.obj','host-hook.obj',
-      'node.lib','user32.lib','comctl32.lib','delayimp.lib','kernel32.lib']);
+      'worker-directory.obj','node.lib','user32.lib','comctl32.lib','delayimp.lib','kernel32.lib',
+      'advapi32.lib','shell32.lib','ole32.lib','uuid.lib']);
     const built=path.join(scratch,'opening-wheel.node'), digest=hash(built);
     if (options.verify) {
-      if (prior?.source!==sourceHash || digest!==prior.binary) throw new Error('The rebuilt module differs from the pinned Windows input module');
+      if (!current || digest!==prior.binary) throw new Error('The rebuilt module differs from the pinned Windows input module');
       return {verified:true,sha256:digest};
     }
-    const record={binary:digest,source:sourceHash,compiler:hash(cc),linker:hash(link),nodeHeaders:hash(nodeHeaders),
+    const record={binary:digest,source:sourceHash,directorySource:directoryHash,compiler:hash(cc),linker:hash(link),nodeHeaders:hash(nodeHeaders),
       delayHook:hash(hook),api,coffTimestamp:fixedTime};
     fs.mkdirSync(path.dirname(output),{recursive:true});
     const pending=fs.mkdtempSync(path.join(path.dirname(output),'.opening-wheel-'));
@@ -75,7 +81,7 @@ function buildOpeningWheel(root, options={}) {
       const staged=path.join(pending,'opening-wheel.node');
       fs.copyFileSync(built,staged);
       fs.renameSync(staged,output);
-      if (prior?.source!==sourceHash || prior.binary!==digest) {
+      if (prior?.source!==sourceHash || prior.directorySource!==directoryHash || prior.binary!==digest) {
         const stagedProof=path.join(pending,'receipt.json');
         fs.writeFileSync(stagedProof,JSON.stringify(record,null,2)+'\n');
         fs.renameSync(stagedProof,proof);
