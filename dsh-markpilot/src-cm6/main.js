@@ -7598,6 +7598,8 @@ class InlineFloatWidget extends WidgetType {
         region.data.texFrom !== this.texFrom || !view.state.field(regionSessionField).presentation.get(region.id)?.preview ||
         entry.geometry.layoutVersion !== floatLayoutVersion) return false;
 
+    // A reused preview can grow past the scroller at its old horizontal anchor.
+    box.style.left = '';
     const geometry = entry.geometry, lease = this.bindContent(box, view);
     const next = { widget: this, lease, phase: 0, inherited: geometry, afterMeasureQueued: true };
     entries.set(box, next);
@@ -7900,7 +7902,7 @@ function positionInlineFloats(inputView) {
         const {f, from, to} = row;
         const region=index.byId.get(row.id);
         if(!region||region.contextVersion!==row.contextVersion||!v.state.field(regionSessionField).presentation.get(row.id)?.preview||entries?.get(f)!==row.entry||row.entry.phase!==row.phase||!f.isConnected||!v.dom.contains(f)||row.entry.lease&&!row.entry.lease.valid()||Number(f.dataset.mpFrom)!==from||Number(f.dataset.mpTo)!==to)continue;
-        const styles = row.widthOnly ? {maxWidth:row.maxWidth+'px',height:'auto',maxHeight:'none',overflowY:'hidden',visibility:'hidden'} : row.hidden ? {visibility:'hidden'} : {left: row.left + 'px', top: row.top + 'px', maxWidth: row.maxWidth + 'px',boxSizing:'border-box',height:row.maxHeight+'px',maxHeight:'none',overflowY:'hidden', visibility: 'visible', zIndex: '20'};
+        const styles = row.widthOnly ? {left:'',maxWidth:row.maxWidth+'px',height:'auto',maxHeight:'none',overflowY:'hidden',visibility:'hidden'} : row.hidden ? {left:'',visibility:'hidden'} : {left: row.left + 'px', top: row.top + 'px', maxWidth: row.maxWidth + 'px',boxSizing:'border-box',height:row.maxHeight+'px',maxHeight:'none',overflowY:'hidden', visibility: 'visible', zIndex: '20'};
         f.dataset.mpPlacement = row.widthOnly?'pending':row.hidden?'no-room':row.overlay?'overlay':row.constrained?'constrained':'free';
         for (const [key, value] of Object.entries(styles)) if (f.style[key] !== value) f.style[key] = value;
         if (row.resetScroll) f.scrollLeft = 0;
@@ -9312,6 +9314,9 @@ ${editorKaiRuleCss()}
   /* 表面参数已提到 :root（--mp-float-alpha / --mp-float-blur），此处只消费不声明：
      这样「更多 → 设置 → 界面透明度」才能逐项调整预渲染框，且与其它浮层互不捆绑。 */
   position: absolute;
+  /* A hidden box still contributes to scrollWidth. Measure from the containing
+     block's left edge until the source anchor has been placed. */
+  left: 0;
   visibility: hidden;
   box-sizing: border-box;
   font-size: 93%;

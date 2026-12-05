@@ -23,6 +23,32 @@ async function geometry(p){return p.evaluate(()=>{
   return {rect:rect(f),bounds,verticalBounds,legacyTop,from,to,sourceStart,sourceEnd,style:{top:f.style.top,left:f.style.left,maxWidth:f.style.maxWidth,height:f.style.height},placement:f.dataset.mpPlacement,overflowY:getComputedStyle(f).overflowY,display:f.classList.contains('mp-inline-float-display'),visibility:getComputedStyle(f).visibility,clientWidth:f.clientWidth,clientHeight:f.clientHeight,clientTop:f.clientTop,offsetWidth:f.offsetWidth,offsetHeight:f.offsetHeight,scrollWidth:f.scrollWidth,scrollHeight:f.scrollHeight,scrollLeft:f.scrollLeft,overflowX:getComputedStyle(f).overflowX,borderBottom:parseFloat(getComputedStyle(f).borderBottomWidth),glyphs:[...f.querySelectorAll('.katex-html [data-typora-source-start]')].filter(e=>e.childElementCount===0&&e.textContent.trim()&&e.getBoundingClientRect().width>0).map(e=>({text:e.textContent,rect:rect(e)})),offsetParent:{class:parent?.className,rect:parent&&rect(parent),clientLeft:parent?.clientLeft,scrollLeft:parent?.scrollLeft}};
  })};
 });}
+// Observe the hidden measuring frames as well as the settled preview. A gutter
+// can appear and disappear before a screenshot taken after the click.
+async function watchPreviewWidth(page) {
+  await page.evaluate(() => {
+    const view = window.mpEngine._view(), scroller = view.scrollDOM;
+    const overflow = () => scroller.scrollWidth - scroller.clientWidth;
+    const baseline = overflow(), original = view.contentDOM.querySelector('.mp-inline-float');
+    let peak = baseline, sawHidden = false, frameId;
+    function sample() {
+      const preview = view.contentDOM.querySelector('.mp-inline-float');
+      if (!preview) return;
+      sawHidden ||= getComputedStyle(preview).visibility === 'hidden';
+      peak = Math.max(peak, overflow());
+    }
+    function frame() { sample(); frameId = requestAnimationFrame(frame); }
+    const observer = new MutationObserver(sample);
+    observer.observe(view.contentDOM, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'data-mp-placement'] });
+    frameId = requestAnimationFrame(frame);
+    window.__finishPreviewWidth = () => {
+      sample(); observer.disconnect(); cancelAnimationFrame(frameId);
+      delete window.__finishPreviewWidth;
+      return { baseline, peak, sawHidden, reused: original !== null && original === view.contentDOM.querySelector('.mp-inline-float') };
+    };
+  });
+  return () => page.evaluate(() => window.__finishPreviewWidth());
+}
 async function main(){
  const argv=process.argv.slice(2),at=argv.indexOf('--sample'),privateSample=at<0?null:path.resolve(argv[at+1]);if(at>=0)argv.splice(at,2);
  const o=args(argv),dir=outputDir(o.out,'float-layout-workflows'),release=acquireSlot();let run;
@@ -38,6 +64,8 @@ async function main(){
   {id:'matrix-block',text:'Start\n\n> $$\n> \\begin{bmatrix}'+long+' & c \\\\ d & e\\end{bmatrix}\n> $$\n'+tail,glyph:'a',sourceNeedle:long,zoom:150,width:700},
   {id:'split-long',text:'Start\n\n> '+('intro '.repeat(8))+'$'+long+'$ after.\n'+tail,glyph:'a',split:true,zoom:100,width:1100},
   {id:'short-inline-control',text:'Start\n\nplain $a+b$ after.\n'+tail,glyph:'a',zoom:100,width:1100},
+  {id:'inline-open-near-edge',text:'Start\n\n'+('例题'.repeat(9))+' $a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+r+s+t$ after.\n'+tail,glyph:'a',zoom:150,width:900,checkOverflow:'open'},
+  {id:'inline-grow-near-edge',text:'Start\n\n'+('例题'.repeat(9))+' $a+b$ after.\n'+tail,glyph:'a',zoom:150,width:900,checkOverflow:'grow'},
   {id:'dense-next-paragraph',text:'Start\n\nplain $a+b$\nNext paragraph starts immediately.\n'+tail,glyph:'a',zoom:100,width:1100},
   {id:'dense-cover-fallback',text:'Start\n\n> '+('dense words '.repeat(60))+'\n> $a+b$\n> '+('dense words '.repeat(100))+'\n'+tail,glyph:'a',zoom:100,width:1100,placement:'overlay'}
  ];
@@ -53,9 +81,31 @@ async function main(){
     await p.keyboard.press('Control+Home');assert((await snapshot(p)).focus,'native keyboard owns editor');
      await p.evaluate(()=>{window.__floatEvents=[];window.__floatPhase='glyph-entry';for(const type of ['mousedown','mousemove','mouseup','keydown','beforeinput','input','focusin','focusout','wheel'])document.addEventListener(type,e=>{if(type==='mousemove'&&!e.buttons)return;const v=window.mpEngine._view(),s=v.state.selection.main,box=e.target.closest?.('.mp-inline-float'),r=type==='wheel'&&box?box.getBoundingClientRect():null,z=window.mpZoom.get()/100;window.__floatEvents.push({type,key:e.key,data:e.data,trusted:e.isTrusted,inEditor:v.contentDOM.contains(e.target),inFloat:!!box,detail:e.detail,x:e.clientX,y:e.clientY,deltaX:e.deltaX,deltaY:e.deltaY,floatClient:r?{left:r.left+box.clientLeft*z,right:r.left+(box.clientLeft+box.clientWidth)*z,top:r.top+box.clientTop*z,bottom:r.top+(box.clientTop+box.clientHeight)*z}:undefined,phase:window.__floatPhase,at:performance.now(),selection:{anchor:s.anchor,head:s.head},focus:v.hasFocus&&document.hasFocus()});},{capture:true,passive:true});});
     const point=await p.evaluate(glyph=>{const v=window.mpEngine._view();const e=[...v.contentDOM.querySelectorAll('.mp-cm6-math .katex-html [data-typora-source-start],.mp-cm6-math-block .katex-html [data-typora-source-start]')].find(e=>e.textContent===glyph&&e.childElementCount===0&&e.getBoundingClientRect().width>0);if(!e)return null;const r=e.getBoundingClientRect();return{x:r.left+r.width*.8,y:r.top+r.height*.5,sourceStart:e.getAttribute('data-typora-source-start'),sourceEnd:e.getAttribute('data-typora-source-end')};},fixture.glyph);assert(point&&point.x>0&&point.y>0,'first visible rendered glyph');c.point=point;c.frames.push(await frame(p,dir,c.id+'-01-rendered',{allowMissingCaret:true}));
+    const finishOpen = fixture.checkOverflow ? await watchPreviewWidth(p) : null;
     await p.mouse.click(point.x,point.y,{delay:65});await sleep(180);const opened=await snapshot(p);c.states.push({name:'opened',...opened});c.geometry=await geometry(p);c.frames.push(await frame(p,dir,c.id+'-02-opened',{allowMissingCaret:true}));
     const expected=fixture.text.indexOf(fixture.sourceNeedle||fixture.glyph,fixture.text.indexOf('$')+1)+1;c.expectedGlyphEndpoint=expected;
     assert(opened.text===fixture.text&&opened.focus&&opened.selection.head===expected,'glyph opens exact source endpoint and retains owner');assert(c.geometry.floats.length===1,'one active preview');
+    if (finishOpen) {
+      c.openWidth = await finishOpen();
+      assert(c.openWidth.sawHidden, 'sampled the initial hidden preview');
+      assert.equal(c.openWidth.baseline, 0, 'page starts without horizontal overflow');
+      assert.equal(c.openWidth.peak, 0, 'opening a preview must never widen the whole editor');
+    }
+    if (fixture.checkOverflow === 'grow') {
+      const finishGrowth = await watchPreviewWidth(p);
+      const inserted = '+a'.repeat(80);
+      await p.keyboard.insertText(inserted);
+      await waitUntil(() => p.evaluate(() => document.querySelector('.mp-inline-float')?.style.visibility === 'visible'), 'wide preview settled');
+      c.grownWidth = await finishGrowth();
+      const grown = await geometry(p), preview = grown.floats[0];
+      assert(preview.scrollWidth > preview.clientWidth, 'long preview keeps its local horizontal scrollbar');
+      assert(c.grownWidth.reused, 'expanded formula reuses the same preview');
+      await p.keyboard.press('Control+z');
+      await waitUntil(async () => { const state = await snapshot(p); return state.text === fixture.text && state.focus && state.selection.head === expected; }, 'undo restores exact source and caret');
+      assert(c.grownWidth.sawHidden, 'sampled the hidden reused preview');
+      assert.equal(c.grownWidth.baseline, 0);
+      assert.equal(c.grownWidth.peak, 0, 'growing a preview must never widen the whole editor');
+    }
     const f=c.geometry.floats[0];c.violations=[];
     if(f.rect.left<f.bounds.left-1)c.violations.push('left edge outside text column');
     if(f.rect.right>f.bounds.right+1)c.violations.push('right edge outside text column');

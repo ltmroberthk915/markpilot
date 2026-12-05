@@ -1,3 +1,9 @@
+# MarkPilot 3.8.1 · DSH 插件 2.1.15
+
+在窄窗口或放大正文后点击行内公式，状态栏上方不再闪出横向滚动条。将短公式一次扩写成长公式时，正文保持原宽，超宽公式可在预览框内横向阅读。
+
+[Windows 安装程序与便携版](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.1) · [DSH 插件 2.1.15](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.15)
+
 # MarkPilot 3.7.4 · DSH 插件 2.1.10
 
 **[MarkPilot 3.8.0 桌面版](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.0)** · **[DSH 插件 2.1.14](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.14)**

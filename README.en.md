@@ -1,3 +1,9 @@
+# MarkPilot 3.8.1 · DSH plugin 2.1.15
+
+Opening inline math in a narrow window or at high zoom keeps the document width stable. The same applies when a short formula grows during editing. You can scroll wide expressions horizontally inside their preview.
+
+[Windows installer and portable build](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.1) · [DSH plugin 2.1.15](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.15)
+
 # MarkPilot 3.7.4 · DSH plugin 2.1.10
 
 Theme settings bring together the book, research report, and default layouts. Each theme keeps its own light and dark appearance. File switching includes an unsaved-changes prompt and per-file draft and caret recovery. Publishing previews are available for WeChat, Zhihu, and static documents.
