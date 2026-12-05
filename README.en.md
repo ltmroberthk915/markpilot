@@ -1,3 +1,7 @@
+# MarkPilot 3.8.2 · DSH plugin 2.1.16
+
+Editor settings now include the Textus Default, Paper, Slate, Forest and Prism palettes. Each has light and dark variants with matching quotation text, backgrounds and borders.
+
 # MarkPilot 3.8.1 · DSH plugin 2.1.15
 
 Opening inline math in a narrow window or at high zoom keeps the document width stable. The same applies when a short formula grows during editing. You can scroll wide expressions horizontally inside their preview.

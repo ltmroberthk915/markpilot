@@ -257,6 +257,29 @@ const PALETTES = [
 ];
 const EMOJI = ['😀','😄','😁','😅','😂','🙂','😉','😊','😍','🤔','😐','😴','😭','😡','👍','👎','👏','🙏','💪','🎉','✨','🔥','💡','✅','❌','⚠️','❓','❗','⭐','📌','📎','📝','📖','📊','📈','📉','🔍','🔧','⚙️','🚀','🐛','🌱','🌸','☕','🍵','🎯','⏰','🧠','💬','📅','🔒','🔑'];
 
+// Textus 1.4.9 document tokens, in light/dark pairs. Keep MarkPilot's
+// syntax-highlighting roles for tokens without a document-theme counterpart.
+for (const [family, label, dark, bg, fg, muted, border, accent, quoteBg, quoteBar] of [
+  ['default', '默认', false, '#ffffff', '#1d1d1f', '#6e6e73', '#d2d2d7', '#007aff', '#f5f5f7', '#d2d2d7'],
+  ['default', '默认', true, '#1c1c1e', '#f5f5f7', '#98989d', '#38383a', '#0a84ff', '#2c2c2e', '#48484a'],
+  ['paper', '纸张', false, '#faf6ee', '#2b2620', '#706758', '#e4dcc8', '#9a5628', '#f1e9d8', '#b5652f'],
+  ['paper', '纸张', true, '#1f1b16', '#e8ddc9', '#9c8f77', '#3a3226', '#d98b52', '#2b241c', '#d98b52'],
+  ['slate', '石板', false, '#f7f8fa', '#1c2128', '#656d77', '#d8dee4', '#3467d2', '#eef1f5', '#3568d4'],
+  ['slate', '石板', true, '#0d1117', '#e6edf3', '#8b949e', '#30363d', '#6ea8fe', '#161b22', '#6ea8fe'],
+  ['forest', '森林', false, '#f5f7f2', '#22301f', '#616d5a', '#dbe3d3', '#487448', '#e9efe3', '#4c7a4c'],
+  ['forest', '森林', true, '#141a12', '#dce8d6', '#8ea184', '#2a3526', '#79b579', '#1c2419', '#79b579'],
+  ['prism', '棱镜', false, '#ffffff', '#1d1d1f', '#6e6e73', '#d2d2d7', '#0b7fa3', '#f5f5f7', '#d2d2d7'],
+  ['prism', '棱镜', true, '#1c1c1e', '#f5f5f7', '#98989d', '#38383a', '#5fd0ec', '#2c2c2e', '#48484a'],
+]) {
+  const mode = dark ? 'dark' : 'light';
+  const base = PALETTES.find(p => p.id === 'telari-' + mode);
+  PALETTES.push({ id: 'textus-' + family + '-' + mode, name: 'Textus ' + label + (dark ? ' 深色' : ' 浅色'), dark, vars: {
+    ...base.vars, '--mp-bg': bg, '--mp-fg': fg, '--mp-heading': fg, '--mp-muted': muted,
+    '--mp-primary': accent, '--mp-border': border, '--mp-codeBg': quoteBg, '--mp-capsule': quoteBg,
+    '--mp-quoteBg': quoteBg, '--mp-quoteBar': quoteBar, '--mp-sel': 'color-mix(in srgb, ' + accent + ' 26%, transparent)',
+  } });
+}
+
 export function installExtras(deps) {
   // The stock panel commits on keyup/change. Text input and IME commits must
   // update the same query before the next Enter, without touching source/history.

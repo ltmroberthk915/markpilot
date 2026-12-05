@@ -9690,6 +9690,18 @@ table.mp-row tr.mp-cell-drag-selected > *, table.mp-row tr.mp-src-sel > th, tabl
 /* 折叠柄：**不参与换行流**，钉在岛的右上角（内边距与岛自身一致：3px），
    于是多行岛上它不会跟着最后一行左移右移；折叠态里回到静态居中。 */
 .mp-toolbar { padding-right: 33px; }
+:root[data-editor-theme^="textus-paper-"] .cm-content {
+  font-family: var(--mp-type-body, Charter, Cambria, "Noto Serif CJK SC", SimSun, serif);
+}
+:root:is([data-editor-theme^="textus-slate-"], [data-editor-theme^="textus-forest-"]) .cm-content {
+  font-family: var(--mp-type-body, system-ui, "Microsoft YaHei", sans-serif);
+}
+:root[data-editor-theme="textus-prism-light"] :is(.mp-toolbar, .mp-outline-dock, .mp-outline) {
+  background-image: linear-gradient(170deg, #6ec5e6, #a9c4e4 50%, #f6cde1);
+}
+:root[data-editor-theme="textus-prism-dark"] :is(.mp-toolbar, .mp-outline-dock, .mp-outline) {
+  background-image: linear-gradient(170deg, #0f3346, #1f2a48 50%, #3b2440);
+}
 .mp-tb-item.mp-tb-fold { position: absolute; top: 3px; right: 3px; }
 .mp-toolbar.is-folded { padding-right: 0; }
 .mp-toolbar.is-folded .mp-tb-item.mp-tb-fold { position: static; }

@@ -1,8 +1,8 @@
 {
   "core": "MarkPilot CM6",
-  "version": "3.8.1",
+  "version": "3.8.2",
   "source": "../MarkPilot-CM6/renderer/cm6",
-  "syncedAt": "2026-12-05T15:09:52.508Z",
+  "syncedAt": "2026-12-05T18:01:16.078Z",
   "generator": "scripts/sync-core.mjs",
   "files": [
     {
@@ -312,8 +312,8 @@
     },
     {
       "path": "app.js",
-      "sha256": "25d67e54149b161bf168374aa27f82a97bc8ccad674130cf1931978795d938a4",
-      "bytes": 1849774
+      "sha256": "cff9c098aa3283c44c98c41676b5941a6fa5dea8a97e58ff9a8efa4f440f013a",
+      "bytes": 1851846
     },
     {
       "path": "fonts/KaTeX_AMS-Regular-CYEKBG2K.woff",
@@ -631,5 +631,5 @@
       "bytes": 486
     }
   ],
-  "coreHash": "f239679cc431f012550615e8919363bab40ee1c032ad790d92da5c6e58f0a958"
+  "coreHash": "636c79a88fb4e32da74f2c5b07d3d8fa105d1cf9f828ed63f9633b7c9dc586ea"
 }
