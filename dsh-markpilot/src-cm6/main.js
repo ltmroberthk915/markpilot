@@ -9449,7 +9449,7 @@ ${editorKaiRuleCss()}
   font-size: 10px; line-height: 12px;
 }
 /* 代码块观感对齐（终判差异清单：字号 −9%、行距收敛） */
-.cm-content .cm-line.mp-code { font-family: var(--mp-font-mono); font-size: 0.85em; line-height: 1.55; position: relative; }
+.cm-content .cm-line.mp-code { font-family: var(--mp-font-mono); font-size: 0.85em; --mp-code-token-size: 1em; line-height: 1.55; position: relative; }
 /* 【代码块底色·选区层·2026-11-13】与 .mp-quote 同族缺陷：行元素上的不透明底色会盖住
    CM6 原生选区层（drawSelection 的 .cm-selectionLayer，负 z-index）⇒ 选中代码块时
    只有块外/边缘看得到高亮，块内中段仍是代码底色。底色改由 ::after 画并放到 -2
@@ -10082,7 +10082,7 @@ const mdHighlight = HighlightStyle.define([
   { tag: t.url, color: "var(--mp-muted)", fontSize: "0.92em" },
   { tag: [t.processingInstruction, t.meta], color: "var(--mp-faint)" },
   { tag: t.quote, color: "var(--mp-muted)" },
-  { tag: t.monospace, fontFamily: "var(--mp-type-code, var(--mp-font-mono))", fontSize: "0.9em" },
+  { tag: t.monospace, fontFamily: "var(--mp-type-code, var(--mp-font-mono))", fontSize: "var(--mp-code-token-size, 0.9em)" },
   /* 代码围栏语法梯子（telari 六级，2.3.3 hljs 对齐） */
   { tag: t.keyword, color: "var(--mp-kw)" },
   { tag: t.string, color: "var(--mp-str)" },
