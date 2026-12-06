@@ -10,13 +10,13 @@ const startAnchor='async function doSave(force = false, grant = null, saveAsOper
 assert.equal(source.split(startAnchor).length,2,'Unique production doSave start');assert.equal(source.split(endAnchor).length,2,'Unique following production function');
 const start=source.indexOf(startAnchor),end=source.indexOf(endAnchor,start);assert(end>start);
 const original=source.slice(start,end).trim();assert(original.endsWith('}'),'Exact function end');
-const carry='return doSave(force, grant, saveAsOperation, automatic);';assert.equal(original.split(carry).length,2,'Unique recursive carry anchor');
+const carry='return doSave(force, grant, saveAsOperation, automatic, 0, fontIntent);';assert.equal(original.split(carry).length,2,'Unique recursive carry anchor');
 assert(original.includes('await saveTask;')&&original.includes('await currentText()')&&original.includes('!operationCurrent()'),'Production await/guard sanity');
 // doSave's real CM Live free name: extract the real liveHealthy declaration; the rig supplies
 // liveBound/liveSession with their real initializers (false/null ⇒ live disabled boundary).
 const liveAnchor='function liveHealthy() { return !!(liveBound && liveSession && !liveSession.error && liveSession.client); }';
 assert.equal(source.split(liveAnchor).length,2,'Unique real liveHealthy declaration');
-const extracted=mode==='on'?original.replace(carry,'return doSave(force, grant);'):original;
+const extracted=mode==='on'?original.replace(carry,'return doSave(force, grant, null, automatic, 0, fontIntent);'):original;
 assert.equal(hash(fs.readFileSync(HOST)),hostSha,'String mutation leaves production exact bytes unchanged');
 after(()=>assert.equal(hash(fs.readFileSync(HOST)),hostSha,'Production file still byte-identical after models'));
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return{promise,resolve,reject};};
