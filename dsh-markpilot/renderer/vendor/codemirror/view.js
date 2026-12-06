@@ -6658,7 +6658,7 @@ class ViewState {
         if (margin < 1000 && !scrollTarget && bias >= 0 && !this.printing && visibleBottom > 0) {
             const unused = Math.max(0, marginTop * margin - Math.max(0, visibleTop));
             marginTop -= unused / margin;
-            openingLead = Math.max(0, Math.min(unused, visibleBottom - visibleTop - margin));
+            openingLead = Math.max(0, Math.min(3 * unused, visibleBottom - visibleTop - margin));
         }
         let viewport = new Viewport(map.lineAt(visibleTop - marginTop * margin, QueryType.ByHeight, oracle, 0, 0).from, map.lineAt(visibleBottom + (1 - marginTop) * margin + openingLead, QueryType.ByHeight, oracle, 0, 0).to);
         // If scrollTarget is given, make sure the viewport includes that position

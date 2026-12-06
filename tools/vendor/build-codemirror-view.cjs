@@ -12,8 +12,8 @@ function generate(){
  const patched=original.replace('    getViewport(bias, scrollTarget) {','    getViewport(bias, scrollTarget) {\n        const margin = this.state.facet(viewportMargin);').replaceAll('1000 /* VP.Margin */','margin');
  // An opening rich viewport may have too little mounted text for consecutive
  // movements. Reinvest the unavailable leading margin below the viewport.
- // Grow by at most that unused amount when a full screen exceeds the budget;
- // the extra lead stops at one screen. Reveals and upward travel keep their budget.
+ // At the document start, cover up to one screen beyond the visible area.
+ // Taper the extra lead as leading space becomes available. Reveals and upward travel keep their budget.
  const bounds='        let { visibleTop, visibleBottom } = this;';
  const tail='visibleBottom + (1 - marginTop) * margin, QueryType.ByHeight';
  assert.equal(patched.split(bounds).length,2);
@@ -23,7 +23,7 @@ function generate(){
    '\n        if (margin < 1000 && !scrollTarget && bias >= 0 && !this.printing && visibleBottom > 0) {'+
    '\n            const unused = Math.max(0, marginTop * margin - Math.max(0, visibleTop));'+
    '\n            marginTop -= unused / margin;'+
-   '\n            openingLead = Math.max(0, Math.min(unused, visibleBottom - visibleTop - margin));'+
+   '\n            openingLead = Math.max(0, Math.min(3 * unused, visibleBottom - visibleTop - margin));'+
    '\n        }').replace(tail,'visibleBottom + (1 - marginTop) * margin + openingLead, QueryType.ByHeight');
  text=text.slice(0,begin)+buffered+text.slice(end);
  const updateAnchor='        if (scrollTarget && (scrollTarget.range.head < viewport.from || scrollTarget.range.head > viewport.to) ||';
