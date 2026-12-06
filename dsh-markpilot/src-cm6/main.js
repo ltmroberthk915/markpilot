@@ -7497,6 +7497,7 @@ function patchInlineMarkDecorations(value, tr, marks) {
   // Underlines contain absolute DOM attributes and image widgets retain their
   // region. Refresh their lines with the same projector used for the edited line.
   const currentLine = [];
+  const grows = after.doc.length > before.doc.length;
   let prefixFrom = Infinity, prefixTo = -1, suffixFrom = Infinity, suffixTo = -1;
   for (const mark of marks) {
     if (mark.to < plan.after.from) {
@@ -7506,6 +7507,9 @@ function patchInlineMarkDecorations(value, tr, marks) {
       }
     } else if (mark.from > plan.after.to) {
       if (mark.uOnly || mark.image) {
+        // Removing text can invalidate many height decorations at once. Keep
+        // the established full projection for that transition, including undo.
+        if (!grows) return null;
         suffixFrom = Math.min(suffixFrom, mark.from);
         suffixTo = Math.max(suffixTo, mark.to);
       }

@@ -110,7 +110,7 @@ test('single splices preserve the complete height comparator across replaced poi
             box(Math.max(0, from - 2), Math.min(length, to + 3), 'outer')]);
         const next = set([point(from, 'new-start'), point(from + insert.length, 'new-end')]);
         const compared = verify([common, old], [common.map(diff), next], diff);
-        assert.ok(compared.windows, 'local splice must retain certified distant chunks');
+        assert.equal(compared.windows, null, 'replaced or deleted text uses the full height comparison');
         verify([old, common], [next, common.map(diff)], diff);
     }
 });
@@ -136,7 +136,7 @@ test('differential edits with overlapping block replacements produce the same he
     let seed = 281711;
     const random = max => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % max; };
     let optimized = 0;
-    for (let trial = 0; trial < 42; trial++) {
+    for (let trial = 0; trial < 126; trial++) {
         const pos = random(length), to = Math.min(length, pos + (trial % 3 ? random(2600) : 0));
         const diff = ChangeSet.of({from: pos, to, insert: trial % 3 === 1 ? '' : 'xx'}, length);
         const a = [], b = [];

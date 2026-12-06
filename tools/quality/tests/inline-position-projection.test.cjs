@@ -103,6 +103,8 @@ test('mapped inline projection preserves current image and underline coordinates
   assert([...end].some(chunk=>start.has(chunk)), 'an untouched chunk must survive the multi-change edit');
   const edited=current.doc.toString();
   assert(m.undo(historyTarget));assert.equal(current.doc.toString(),doc);checkProjection(m,current);
+  const undone=chunks(current.field(m.inlineMarkDecorations));
+  assert(![...undone].some(chunk=>end.has(chunk)), 'shrinking edits with positioned marks keep the full projection');
   assert(m.redo(historyTarget));assert.equal(current.doc.toString(),edited);checkProjection(m,current);
 
   // A picture must be projected even in a document without an underline;
