@@ -1035,7 +1035,7 @@ function createWindow(session = state) {   // 【文件多开·第 3 步·3a】�
       if (W.isDestroyed() || S.documentId !== documentId || S.revision !== revision || r.response === 2) return;
       if (r.response === 0) {
         const intent = W.__pendingClose = { documentId, revision };
-        sendTo(W, 'menu', 'save');
+        sendTo(W, 'menu', 'saveBeforeClose');
         setTimeout(() => { if (!W.isDestroyed() && W.__pendingClose === intent) W.__pendingClose = null; }, 8000).unref();
       } else W.destroy();
     } catch (error) { dbg('doc:close-handshake-error', error.message); }

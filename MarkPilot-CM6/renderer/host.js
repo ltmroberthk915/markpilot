@@ -88,6 +88,7 @@ let saveBlocked = false;
 let lastSaveError = null;
 let sourceRecovery = null;
 let observedSource = null;
+let fontSaveDocumentId = null;
 let recoverySerial = 0;
 let saveAsSerial = 0;
 let staleRetries = 0, staleScope = null; // 可自愈暂态计数+作用域（文档/路径/恢复序号/live epoch），切换即重置
@@ -661,7 +662,28 @@ async function keepMine() {
   if(!grant?.ok){saveFailure(grant,filePath);return false;}
   return doSave(true,grant);
 }
-async function doSave(force = false, grant = null, saveAsOperation = null, automatic = null, staleDepth = 0) {
+function ordinarySaveFontIntent() {
+  if (!/^Win/.test(globalThis.navigator?.platform || '') || !documentId || !filePath || fontSaveDocumentId === documentId) return null;
+  const engine = window.mpEngine;
+  try {
+    const source = engine?.documentSession?.();
+    return source ? { documentId, filePath, recoverySerial, saveAsSerial, engine, source } : null;
+  } catch { return null; }
+}
+function prepareAcknowledgedSaveFonts(intent, receipt) {
+  if (!intent || fontSaveDocumentId === documentId || intent.documentId !== documentId ||
+      receipt.documentId !== documentId || receipt.revision !== revision || receipt.filePath !== filePath ||
+      intent.filePath !== filePath || intent.recoverySerial !== recoverySerial ||
+      intent.saveAsSerial !== saveAsSerial || intent.engine !== window.mpEngine) return;
+  // Recheck the engine itself: the shell may still be waiting for its change notification.
+  try {
+    const now = intent.engine.documentSession();
+    if (now.epoch !== intent.source.epoch || now.sourceRevision !== intent.source.sourceRevision) return;
+    fontSaveDocumentId = documentId;
+    intent.engine.prepareSavedTableFonts?.();
+  } catch { /* A rendering error must never change the completed save. */ }
+}
+async function doSave(force = false, grant = null, saveAsOperation = null, automatic = null, staleDepth = 0, fontIntent = null) {
   const operationCurrent = () => saveAsOperation === null || saveAsOperation === saveAsSerial;
   if (!operationCurrent() || (!force && (!automatic || !autoCurrent(automatic)))) return false;
   if (window.mpEngine?.commands && !window.mpEngine.commands.capture()) {
@@ -679,7 +701,7 @@ async function doSave(force = false, grant = null, saveAsOperation = null, autom
     const id = documentId;
     await saveTask;
     if (documentId !== id || !operationCurrent() || (!force && !autoCurrent(automatic))) return false;
-    if (force || dirty) return doSave(force, grant, saveAsOperation, automatic);
+    if (force || dirty) return doSave(force, grant, saveAsOperation, automatic, 0, fontIntent);
     return true;
   }
   if (saveBlocked && !grant) return false;
@@ -783,7 +805,9 @@ async function doSave(force = false, grant = null, saveAsOperation = null, autom
       lastSaveError = null; saveBlocked = false; sourceRecovery = null;
       staleScope = null; staleRetries = 0;
       hideBanner(); refreshTitle();
-      await window.mpHost.docSaved(filePath, r);
+      const acknowledged = await window.mpHost.docSaved(filePath, r);
+      if (acknowledged === true && fontIntent && force && !grant && !automatic && saveAsOperation === null)
+        prepareAcknowledgedSaveFonts(fontIntent, r);
       return true;
     } catch (e) {
       if (documentId === capture.documentId && recoverySerial === capture.recoverySerial && operationCurrent()) {
@@ -807,7 +831,7 @@ async function doSave(force = false, grant = null, saveAsOperation = null, autom
     if (!sameScope() || !operationCurrent() || saveBlocked || lastSaveError) return false;
     await new Promise(resolve => setTimeout(resolve, 350));
     if (!sameScope() || !operationCurrent() || saveBlocked || lastSaveError) return false;
-    return doSave(true, null, null, null, depth);
+    return doSave(true, null, null, null, depth, fontIntent);
   }
   return outcome;
 }
@@ -943,7 +967,12 @@ window.mpHost.onMenu(async (cmd) => {
       return;
     }
     case 'new': await newDocument(); break;
-    case 'save': if (!(await doSave(true))) await window.mpHost.cancelCloseSave(); break;
+    case 'save':
+    case 'saveBeforeClose': {
+      const intent = cmd === 'save' ? ordinarySaveFontIntent() : null;
+      if (!(await doSave(true, null, null, null, 0, intent))) await window.mpHost.cancelCloseSave();
+      break;
+    }
     case 'saveThenReload': if (await doSave(true)) await window.mpHost.reloadView(); break;
     case 'saveAs': await saveAsFlow(); break;
     case 'closeFile': await newDocument({ replace: true }); break;

@@ -3224,6 +3224,16 @@ function prepareTableMathFonts(inputView, table) {
     fonts.load(font, 'A').catch(() => requested.delete(font));
   }
 }
+function prepareSavedTableFonts() {
+  if (!view || view.destroyed || view.composing || view.compositionStarted || cellComposing ||
+      view.state.doc.length <= 50000 || view.state.readOnly) return;
+  const index = view.state.field(regionIndexField);
+  const owner = view.dom.ownerDocument;
+  if (!owner.fonts?.load || owner.documentElement.dataset.userTheme === 'on' || owner.getElementById('mp-user-theme')) return;
+  const {from, to} = view.viewport;
+  const [table] = regionsBetween(index, from, Math.min(view.state.doc.length, to + 4096), 'table');
+  if (table) prepareTableMathFonts(view, table.data);
+}
 class TableRowWidget extends WidgetType {
   estimateUnseenRow(lineHeight) {
     // Unknown block widgets normally reserve a single text line. A rendered row
@@ -11676,6 +11686,7 @@ function boot(content) {
   window.mpEngine = {
     getValue: () => (view ? view.state.doc.toString() : ""),
     commands,
+    prepareSavedTableFonts,
     history: kind => historyCommand(kind === 'redo' ? redo : undo),
     documentSession: () => ({ epoch: view.state.field(regionIndexField).epoch, sourceRevision }),
     isComposing: () => cellComposing || !!view?.composing,
