@@ -6654,7 +6654,13 @@ class ViewState {
         let marginTop = 0.5 - Math.max(-0.5, Math.min(0.5, bias / margin / 2));
         let map = this.heightMap, oracle = this.heightOracle;
         let { visibleTop, visibleBottom } = this;
-        let viewport = new Viewport(map.lineAt(visibleTop - marginTop * margin, QueryType.ByHeight, oracle, 0, 0).from, map.lineAt(visibleBottom + (1 - marginTop) * margin, QueryType.ByHeight, oracle, 0, 0).to);
+        let openingLead = 0;
+        if (margin < 1000 && !scrollTarget && bias >= 0 && !this.printing && visibleBottom > 0) {
+            const unused = Math.max(0, marginTop * margin - Math.max(0, visibleTop));
+            marginTop -= unused / margin;
+            openingLead = Math.max(0, Math.min(unused, visibleBottom - visibleTop - margin));
+        }
+        let viewport = new Viewport(map.lineAt(visibleTop - marginTop * margin, QueryType.ByHeight, oracle, 0, 0).from, map.lineAt(visibleBottom + (1 - marginTop) * margin + openingLead, QueryType.ByHeight, oracle, 0, 0).to);
         // If scrollTarget is given, make sure the viewport includes that position
         if (scrollTarget) {
             let { head } = scrollTarget.range;
