@@ -7,7 +7,6 @@ if(pdfWorkerArgument){require('./shell/pdf-worker').run(pdfWorkerArgument.slice(
 /* nativeImage 是「图片进剪贴板」的前置：普查实测漏了它 ⇒ 图片右键「复制图片」必然失败
    （nativeImage is not defined 被 try/catch 吞成 {ok:false}，用户看到"复制图片失败"）。 */
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeTheme, net, clipboard, nativeImage, ClipboardItem, safeStorage } = require('electron');
-if (process.platform === 'win32') app.commandLine.appendSwitch('disable-gpu-compositing');
 
 /* api44-fix-r1: Electron 44 public clipboard adaptation (allowlisted MIME items,
  * serialized native-write lane, factory DI for unit tests; no legacy API emulation,
