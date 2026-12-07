@@ -27,7 +27,10 @@ onmessage = ({ data }) => {
     } else throw Error('Invalid Markdown Worker message');
     revision = data.revision; clearTimeout(timer);
     timer = setTimeout(() => {
-      try { postMessage({ type: 'tree', revision, length: text.length, wire: codec.encode(rawParser.parse(text), rawParser.nodeSet) }); }
+      try {
+        const wire = codec.encodeTransfer(rawParser.parse(text), rawParser.nodeSet);
+        postMessage({ type: 'tree', revision, length: text.length, wire }, [wire.records.buffer, wire.words.buffer]);
+      }
       catch (error) { postMessage({ type: 'error', revision, error: error.message }); }
     }, 75);
   } catch (error) { postMessage({ type: 'error', revision: data.revision, error: error.message }); }

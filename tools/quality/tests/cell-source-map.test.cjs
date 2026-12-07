@@ -12,6 +12,15 @@ test('literal table pipes have distinct DOM and source boundaries',async()=>{
  assert.equal(cellSourceOffset(mapped,999),4);assert.equal(cellTextOffset(mapped,-1),0);
 });
 
+test('display-only table text agrees with editable UTF-16 decoding', async () => {
+ const {displayCellText, mappedCellSource} = await source;
+ const parts = ['', '|', '\\', '\\|', '\\\\|', '\r\n', '\u0000', '<br>', '😀', 'e\u0301'];
+ for (const left of parts) for (const right of parts) {
+   const cell = left + right;
+   assert.equal(displayCellText(cell), mappedCellSource(cell).text);
+ }
+});
+
 test('a following character and selected deletion preserve the pipe escape',async()=>{
  const {cellTextChange}=await source;
  assert.deepEqual(cellTextChange('a\\|b','a|Xb'),{from:3,to:3,insert:'X',source:'a\\|Xb'});

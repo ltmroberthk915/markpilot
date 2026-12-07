@@ -232,7 +232,8 @@ test('工具岛：只保留编辑/单次动作，脚注 x¹ 占插空行位，�
   assert.equal(ids.includes('more'), true);
 });
 
-const extrasSource = fs.readFileSync(EXTRAS, 'utf8');
+// 跨行 CSS 断言在 LF 和 Windows CRLF 检出中检查相同内容。
+const extrasSource = fs.readFileSync(EXTRAS, 'utf8').replace(/\r\n/g, '\n');
 const slice = (start, end) => {
   const from = extrasSource.indexOf(start);
   assert.ok(from >= 0, `缺少锚点：${start}`);

@@ -17,14 +17,18 @@ export function createRawTreeCodec({ Tree, TreeBuffer, NodeProp }) {
     ]);
   }
 
-  function encodeNode(node, nodeSet) {
+  // Private Worker payloads are read-only until decoded. Structured clone preserves
+  // shared references, so the renderer need only deserialize one empty array.
+  const workerEmpty = Object.freeze([]);
+  function encodeNode(node, nodeSet, compact) {
     if (node instanceof TreeBuffer) {
       check(node.set === nodeSet, "Raw TreeBuffer belongs to a different NodeSet");
       return { k: "b", l: node.length, b: node.buffer.slice() };
     }
     check(node instanceof Tree, "Expected a genuine Tree or TreeBuffer");
     check(nodeSet.types[node.type.id] === node.type, "Raw Tree type is absent from NodeSet");
-    const props = node.propValues.map(([prop, value]) => {
+    const values = node.propValues;
+    const props = compact && !values.length ? workerEmpty : values.map(([prop, value]) => {
       const id = typeof prop === "number" ? prop : prop.id;
       const name = nameById.get(id);
       check(!!name, "Unsupported raw per-node property " + id + "; mixed/stopped trees are not raw");
@@ -33,26 +37,108 @@ export function createRawTreeCodec({ Tree, TreeBuffer, NodeProp }) {
     });
     return {
       k: "t", i: node.type.id, l: node.length,
-      p: Array.from(node.positions), v: props,
-      c: node.children.map((child) => encodeNode(child, nodeSet)),
+      p: compact && !node.positions.length ? workerEmpty : Array.from(node.positions), v: props,
+      c: compact && !node.children.length ? workerEmpty : node.children.map((child) => encodeNode(child, nodeSet, compact)),
     };
   }
 
-  function encode(tree, nodeSet) {
-    return { schema, types: manifest(nodeSet), root: encodeNode(tree, nodeSet) };
+  function encode(tree, nodeSet, compact = false) {
+    return { schema, types: manifest(nodeSet), root: encodeNode(tree, nodeSet, compact) };
+  }
+
+  // A private worker message owns both arrays. Never transfer a parser-owned buffer.
+  // Each record contains a type (or -1 for TreeBuffer), length and item count.
+  // Tree records also contain a property mask, its values, and the position before each child.
+  const transferredSchema = "mp-lezer-transfer-v1";
+  function encodeTransfer(tree, nodeSet) {
+    const records = [], buffers = [];
+    let bufferWords = 0;
+    function write(node) {
+      if (node instanceof TreeBuffer) {
+        check(node.set === nodeSet, "Raw TreeBuffer belongs to a different NodeSet");
+        records.push(-1, node.length, node.buffer.length);
+        buffers.push(node.buffer);
+        bufferWords += node.buffer.length;
+        return;
+      }
+      check(node instanceof Tree && nodeSet.types[node.type.id] === node.type, "Invalid raw Tree");
+      const maskAt = records.push(node.type.id, node.length, node.children.length, 0) - 1;
+      let mask = 0;
+      const values = node.propValues;
+      if (values.length) {
+        const props = [];
+        for (const [prop, value] of values) {
+          const id = typeof prop === "number" ? prop : prop.id;
+          const index = namedProps.findIndex(([, known]) => known.id === id);
+          check(index >= 0 && !(mask & (1 << index)) && Number.isFinite(value), "Unsupported raw per-node property");
+          props[index] = value;
+          mask |= 1 << index;
+        }
+        records[maskAt] = mask;
+        for (let i = 0; i < namedProps.length; i++) if (mask & (1 << i)) records.push(props[i]);
+      }
+      for (let i = 0; i < node.children.length; i++) {
+        records.push(node.positions[i]);
+        write(node.children[i]);
+      }
+    }
+    write(tree);
+    const words = new Uint16Array(bufferWords);
+    let offset = 0;
+    for (const buf of buffers) { words.set(buf, offset); offset += buf.length; }
+    return {schema: transferredSchema, types: manifest(nodeSet), records: Float64Array.from(records), words};
+  }
+
+  function treeBuffer(buffer, length, nodeSet) {
+    check(buffer instanceof Uint16Array && buffer.length % 4 === 0, "Invalid TreeBuffer payload");
+    for (let i = 0; i < buffer.length; i += 4) {
+      const id = buffer[i], from = buffer[i + 1], to = buffer[i + 2], end = buffer[i + 3];
+      check(!!nodeSet.types[id], "Unknown TreeBuffer type ID");
+      check(from <= to && to <= length && end >= i + 4 && end <= buffer.length && end % 4 === 0, "Invalid TreeBuffer record");
+    }
+    return new TreeBuffer(buffer.slice(), length, nodeSet);
+  }
+
+  function decodeTransfer({records, words}, nodeSet) {
+    check(records instanceof Float64Array && words instanceof Uint16Array, "Invalid transferred tree arrays");
+    let at = 0, offset = 0;
+    function read() {
+      const id = records[at++], length = records[at++], count = records[at++];
+      check(integer(length) && integer(count), "Invalid transferred node lengths");
+      if (id === -1) {
+        check(count <= words.length - offset, "Truncated TreeBuffer payload");
+        const buf = words.subarray(offset, offset + count);
+        offset += count;
+        return treeBuffer(buf, length, nodeSet);
+      }
+      const mask = records[at++];
+      check(integer(id) && !!nodeSet.types[id] && integer(mask) && mask < (1 << namedProps.length), "Invalid transferred Tree header");
+      const props = [];
+      for (let i = 0; i < namedProps.length; i++) {
+        if (mask & (1 << i)) {
+          const value = records[at++];
+          check(Number.isFinite(value), "Invalid raw property value");
+          props.push([namedProps[i][1], value]);
+        }
+      }
+      check(count <= (records.length - at) / 4, "Truncated child list");
+      const children = [], positions = [];
+      for (let i = 0; i < count; i++) {
+        const pos = records[at++], child = read();
+        check(integer(pos) && pos + child.length <= length, "Child exceeds raw node length");
+        children.push(child); positions.push(pos);
+      }
+      return new Tree(nodeSet.types[id], children, positions, length, props);
+    }
+    const tree = read();
+    check(at === records.length && offset === words.length, "Unexpected trailing tree records");
+    return tree;
   }
 
   function decodeNode(node, nodeSet) {
     check(node && integer(node.l), "Invalid raw node length");
     if (node.k === "b") {
-      check(node.b instanceof Uint16Array && node.b.length % 4 === 0, "Invalid TreeBuffer payload");
-      for (let i = 0; i < node.b.length; i += 4) {
-        const id = node.b[i], from = node.b[i + 1], to = node.b[i + 2], end = node.b[i + 3];
-        check(!!nodeSet.types[id], "Unknown TreeBuffer type ID");
-        check(from <= to && to <= node.l && end >= i + 4 && end <= node.b.length && end % 4 === 0, "Invalid TreeBuffer record");
-      }
-      // Independent typed data, plus independent Tree nodes, for every decode.
-      return new TreeBuffer(node.b.slice(), node.l, nodeSet);
+      return treeBuffer(node.b, node.l, nodeSet);
     }
     check(node.k === "t" && integer(node.i) && !!nodeSet.types[node.i], "Invalid Tree type ID");
     check(Array.isArray(node.c) && Array.isArray(node.p) && node.c.length === node.p.length, "Invalid child positions");
@@ -73,12 +159,12 @@ export function createRawTreeCodec({ Tree, TreeBuffer, NodeProp }) {
   }
 
   function decode(wire, nodeSet) {
-    check(wire && wire.schema === schema, "Unknown raw tree schema");
+    check(wire && (wire.schema === schema || wire.schema === transferredSchema), "Unknown raw tree schema");
     check(JSON.stringify(wire.types) === JSON.stringify(manifest(nodeSet)), "NodeSet type manifest mismatch");
-    return decodeNode(wire.root, nodeSet);
+    return wire.schema === transferredSchema ? decodeTransfer(wire, nodeSet) : decodeNode(wire.root, nodeSet);
   }
 
-  return { schema, manifest, encode, decode };
+  return { schema, manifest, encode, encodeTransfer, decode };
 }
 
 // The enclosing wrapper must use this only for ranges [0,input.length].

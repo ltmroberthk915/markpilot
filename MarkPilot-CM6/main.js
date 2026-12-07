@@ -7,7 +7,6 @@ if(pdfWorkerArgument){require('./shell/pdf-worker').run(pdfWorkerArgument.slice(
 /* nativeImage 是「图片进剪贴板」的前置：普查实测漏了它 ⇒ 图片右键「复制图片」必然失败
    （nativeImage is not defined 被 try/catch 吞成 {ok:false}，用户看到"复制图片失败"）。 */
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, nativeTheme, net, clipboard, nativeImage, ClipboardItem, safeStorage } = require('electron');
-if (process.platform === 'win32') app.commandLine.appendSwitch('disable-gpu-compositing');
 
 /* api44-fix-r1: Electron 44 public clipboard adaptation (allowlisted MIME items,
  * serialized native-write lane, factory DI for unit tests; no legacy API emulation,
@@ -1035,7 +1034,7 @@ function createWindow(session = state) {   // 【文件多开·第 3 步·3a】�
       if (W.isDestroyed() || S.documentId !== documentId || S.revision !== revision || r.response === 2) return;
       if (r.response === 0) {
         const intent = W.__pendingClose = { documentId, revision };
-        sendTo(W, 'menu', 'save');
+        sendTo(W, 'menu', 'saveBeforeClose');
         setTimeout(() => { if (!W.isDestroyed() && W.__pendingClose === intent) W.__pendingClose = null; }, 8000).unref();
       } else W.destroy();
     } catch (error) { dbg('doc:close-handshake-error', error.message); }
@@ -1936,10 +1935,15 @@ handle('image:pick', async (_e, opts = {}) => {
 });
 // Name allocation and write receipts are serial across all editor windows.
 let imageAssetsQueue = Promise.resolve();
-handle('image:saveToAssets', (_e, opts = {}) => {
+handle('image:saveToAssets', (event, opts = {}) => {
   const result = imageAssetsQueue.then(async () => {
     const delay = process.env.MP_TEST_HOOKS === '1' ? Math.min(5000, Math.max(0, Number(process.env.MP_TEST_IMAGE_DELAY_MS) || 0)) : 0;
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (Object.hasOwn(opts, 'expectedDocumentId')) {
+      const session = sessionOf(event.sender);
+      if (event.sender.isDestroyed() || session.documentId !== opts.expectedDocumentId || session.filePath !== opts.docPath)
+        return { ok:false, code:'MP_IMAGE_DOCUMENT_CHANGED', error:'文档已变化，图片操作已取消' };
+    }
     return imgSaveToAssets(opts);
   });
   imageAssetsQueue = result.catch(() => {});

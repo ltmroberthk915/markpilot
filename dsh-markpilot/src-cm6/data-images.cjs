@@ -4,6 +4,11 @@ const LIMITS = Object.freeze({ imageBytes: 16 * 1024 * 1024, totalBytes: 64 * 10
 const extensions = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'image/bmp': '.bmp', 'image/svg+xml': '.svg', 'image/avif': '.avif', 'image/x-icon': '.ico', 'image/tiff': '.tif' };
 const ASSET_LIMITS = Object.freeze({ ...LIMITS, imageBytes: 32 * 1024 * 1024, imageChars: 96 * 1024 * 1024 });
 function imageExtension(mime) { const key=String(mime || '').split(';')[0].trim().toLowerCase();return Object.hasOwn(extensions,key)?extensions[key]:null; }
+function imageMimeForName(name) {
+  const ext = /\.[^.\\/]+$/.exec(String(name || ''))?.[0].toLowerCase();
+  const canonical = ext === '.jpeg' ? '.jpg' : ext === '.tiff' ? '.tif' : ext;
+  return Object.keys(extensions).find(type => extensions[type] === canonical) || null;
+}
 const fail = message => { throw Object.assign(new Error(message), { code: 'MP_EXPORT_DATA_IMAGE' }); };
 const whitespace = c => c === 9 || c === 10 || c === 12 || c === 13 || c === 32;
 function planImages(refs, limits, ceiling) {
@@ -51,4 +56,4 @@ function planImages(refs, limits, ceiling) {
 }
 const planDataImages = (refs, limits = LIMITS) => planImages(refs, limits, LIMITS);
 const planAssetDataImages = (refs, limits = ASSET_LIMITS) => planImages(refs, limits, ASSET_LIMITS);
-module.exports = { LIMITS, planDataImages, planAssetDataImages, imageExtension };
+module.exports = { LIMITS, ASSET_LIMITS, planDataImages, planAssetDataImages, imageExtension, imageMimeForName };

@@ -39,6 +39,7 @@ import { cachedTableWidths, registerTableWidths, inspectTableWidths } from "./ta
 import { mathCompletion } from "./completion.js";
 import { horizontalFrame, localPoint, horizontalScrollbarHit } from './floating-layout.js';
 import { previewFrame, PREVIEW_MAX_DISPLACEMENT, controlObstacles, textObstacles } from './overlay-layout.js';
+import { trackImageMove } from './image-move.mjs';
 import { createRegionIndex, regionAt, regionsBetween, selectionTouchesRegion, hiddenFenceLines } from './region-index.js';
 import { createRegionSession, activateRegion, retireRegion, expandRegionPayload } from './region-session.js';
 import { containerContext, createContainerContextReader, bindContainer } from './container-presentation.js';
@@ -53,6 +54,7 @@ import { createHistoryGuard } from './history-guard.mjs';
 import { editPlan, inlineCodeRanges, rangesTouching } from './edit-plan.js';
 import { installToolbar, wrap as wrapInline, TOOLBAR_ACTIONS } from "./toolbar.js";
 import { installExtras } from "./extras.js";
+import { attachTableGrips, planTableMove } from "./table-reorder.mjs";
 /* 【文章版式·书页/研报】投影层：只写根属性 + 标题行编号装饰；配方唯一来源是 article-recipes.js。
    未选择（plain）时这一组扩展**不产生任何 DOM/CSS 变化**（属性不写、编号不出）。 */
 import { articleEditionField, setArticleEdition, articleEditionExtension, applyArticleEdition, installArticleEditionStyles, interfaceIsDark } from './edition-view.js';
@@ -71,7 +73,7 @@ import { fileUrlOfPath, resolveImageSource, hasImageCandidate } from './image-pa
 import { beginNativeImageTransfer, sourceImageTicket } from './image-transfer.js';
 import { imageInsertions, cancelImageInsertions } from './image-insertion.js';
 import { mappedMathSource, mathSourcePosition } from './math-source-map.js';
-import { mappedCellSource, mappedEditableCell, cellSourceOffset, cellTextOffset, editedCellSourceOffset, cellTextChange, cellCaretEdge } from './cell-source-map.js';
+import { displayCellText, mappedCellSource, mappedEditableCell, cellSourceOffset, cellTextOffset, editedCellSourceOffset, cellTextChange, cellCaretEdge } from './cell-source-map.js';
 import { cellMathTarget, placeCellMathPreview, cellPreviewLocal, cellPreviewInteractive, cellPreviewRenderKey, cellPreviewIsCurrent, cellPreviewOnscreen } from './cell-math-preview.js';
 import { CELL_ATOM_CLASS, CELL_OPEN_ALL, cellMathParts, atomizedParts, openMathIndex, texOffsetToCell, cellSurfacePlan, surfaceMatches, planSlice } from './cell-math-projection.js';
 import { installSplit } from "./splitview.js";
@@ -123,18 +125,25 @@ function renderMathDOM(span, tex, display) {
   const key = (display ? 'B' : 'I') + tex, cached = mathTemplates.get(key);
   if (cached) {
     mathTemplates.delete(key); mathTemplates.set(key, cached);
+    if (!cached.template) {
+      // Preserve the existing HTML and parsing context. Repeated uses share
+      // a detached, immutable template; mounted nodes are never retained.
+      const template = document.createElement('template');
+      template.innerHTML = cached.html;
+      cached.template = template; cached.html = null;
+    }
     span.appendChild(cached.template.content.cloneNode(true));
     return;
   }
   const html = renderMathHTML(tex, display);
   if (html === null) { span.textContent = tex; return; }
   const template = document.createElement('template'); template.innerHTML = html;
-  /* 【只在这里做一次】模板是后续所有克隆的母本 ⇒ 静态层与活动层自动共享同一组断点，
-     不需要每次渲染重扫，也不需要第二套实现。 */
-  span.appendChild(template.content.cloneNode(true));
+  // A first mount can adopt the parsed children directly. Keep an immutable
+  // string until a second mount needs a reusable DOM template.
+  span.appendChild(template.content);
   const bytes = key.length + html.length;
   if (bytes > 1_000_000) return;
-  mathTemplates.set(key, { template, bytes }); mathTemplateBytes += bytes;
+  mathTemplates.set(key, { template: null, html, bytes }); mathTemplateBytes += bytes;
   while (mathTemplateBytes > 1_000_000 || mathTemplates.size > 128) {
     const oldest = mathTemplates.keys().next().value;
     mathTemplateBytes -= mathTemplates.get(oldest).bytes; mathTemplates.delete(oldest);
@@ -2595,6 +2604,7 @@ function cellHTML(text) {
   const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const attr = s => esc(s).replace(/"/g, '&quot;');
   return renderInline(text, {
+    tableAtom: true,
     cellOffsets: true,
     link: href => {
       const url = webLink(href);
@@ -3201,7 +3211,7 @@ function mathFontsForTable(table) {
       remaining -= cell.length;
       if (remaining < 0) break;
       if (!cell.includes('$')) continue;
-      renderInline(mappedCellSource(cell).text, {math(tex) {
+      renderInline(displayCellText(cell), {tableAtom: true, math(tex) {
         need.add('16px KaTeX_Main');
         if (/[a-zA-Z]/.test(tex)) need.add('italic 16px KaTeX_Math');
         if (/\\(?:mathbb|leqslant|geqslant)\b/.test(tex)) need.add('16px KaTeX_AMS');
@@ -3224,6 +3234,40 @@ function prepareTableMathFonts(inputView, table) {
     fonts.load(font, 'A').catch(() => requested.delete(font));
   }
 }
+function prepareSavedTableFonts() {
+  if (!view || view.destroyed || view.composing || view.compositionStarted || cellComposing ||
+      view.state.doc.length <= 50000 || view.state.readOnly) return;
+  const index = view.state.field(regionIndexField);
+  const owner = view.dom.ownerDocument;
+  if (!owner.fonts?.load || owner.documentElement.dataset.userTheme === 'on' || owner.getElementById('mp-user-theme')) return;
+  const {from, to} = view.viewport;
+  const [table] = regionsBetween(index, from, Math.min(view.state.doc.length, to + 4096), 'table');
+  if (table) prepareTableMathFonts(view, table.data);
+}
+// Each table row is a separate native table. Share only the empty column
+// structure for a small table's identical consecutive initial width vectors.
+// All mounted columns, their later CSS changes and all cell contents are private.
+const initialColumnsByDocument = new WeakMap();
+function freshTableColumns(owner, widths) {
+  const bounded = widths.length >= 2 && widths.length <= 12;
+  const prior = bounded && initialColumnsByDocument.get(owner);
+  if (prior && widths.length === prior.widths.length &&
+      widths.every((width, index) => width === prior.widths[index]))
+    return prior.model.cloneNode(true);
+  const group = owner.createElement("colgroup");
+  for (const width of widths) {
+    const col = owner.createElement("col");
+    col.style.width = width + "%";
+    group.appendChild(col);
+  }
+  if (bounded) {
+    // Never keep a reference to mounted DOM. A narrower viewport or a different
+    // fitted vector replaces the one bounded snapshot for this document.
+    initialColumnsByDocument.set(owner, {widths: widths.slice(), model: group.cloneNode(true)});
+  }
+  return group;
+}
+
 class TableRowWidget extends WidgetType {
   estimateUnseenRow(lineHeight) {
     // Unknown block widgets normally reserve a single text line. A rendered row
@@ -3344,8 +3388,6 @@ class TableRowWidget extends WidgetType {
     }
     if (!reusableWrap) table.className = "mp-row";
     this.tableEl = table;                    // fitWidthsNow 需要真实可用宽度（挂载后才有）
-    const colgroup = reusableWrap ? table.firstElementChild : document.createElement("colgroup");
-    const cols = reusableWrap ? [...colgroup.children] : [];                         // col 元素留着，挂载后按实测宽度重写一次
     const geometry = cachedTableGeometry(inputView, this.geometry);
     const hasFit = geometry?.fittedWidth > 0;
     const fitMetadata = tableWidthMetadata(region?.data);
@@ -3360,8 +3402,9 @@ class TableRowWidget extends WidgetType {
     const padHintData = fitMetadata && !this.isHeader && this.activeCol < 0 ? region.data : null;
     const padHints = !reusableWrap && padHintData && !fitActive()
       ? tablePadEvidence(inputView, padHintData, initialWidths, hasFit ? geometry.fittedWidth : null, false) : null;
+    const colgroup = reusableWrap ? table.firstElementChild : freshTableColumns(table.ownerDocument, initialWidths);
+    const cols = [...colgroup.children];
     if (!reusableWrap) {
-      initialWidths.forEach((w) => { const col = document.createElement("col"); col.style.width = w + "%"; colgroup.appendChild(col); cols.push(col); });
       table.appendChild(colgroup);
     } else {
       // Use the same cached/frozen shared policy as a freshly mounted row.
@@ -3447,8 +3490,13 @@ class TableRowWidget extends WidgetType {
            因此是**格文本坐标**。激活覆盖层用的是 doc.sliceString(from,to)（含填充空白），
            两者的换算在激活侧一次完成（见 tablePointerPosition），
            这里不掺任何偏移，避免两处各算一次。 */
-        cell.innerHTML = cellHTML(mappedCellSource(this.cells[k] || "").text);
-        if (cell.querySelector(".mp-cm6-math")) cell.classList.add("mp-cell-has-math");
+        const text = displayCellText(this.cells[k] || "");
+        const html = cellHTML(text);
+        // Plain output can be mounted directly. Preserve the HTML parser's
+        // handling of entities, tags, null characters and CR line endings.
+        if (/[<&\u0000\r]/.test(html)) cell.innerHTML = html;
+        else cell.textContent = html;
+        if (text.includes('$') && cell.querySelector(".mp-cm6-math")) cell.classList.add("mp-cell-has-math");
         if (padHints?.[k] === 1 && cell.classList.contains("mp-cell-has-math"))
           cell.style.setProperty("--mp-cell-pad-x", "3px");
       }
@@ -3499,6 +3547,114 @@ class TableRowWidget extends WidgetType {
     this.tableEl = null;
   }
 }
+// Place after TableRowWidget: the map belongs to this view and can survive
+// virtual DOM reuse. Re-read actual source coordinates at pointerdown and up.
+const tableReorderPlugin = ViewPlugin.define(v => {
+  const region = () => v.state.field(regionIndexField, false);
+  const writable = () => !v.state.readOnly && !cellComposing && !v.composing &&
+    !(cellEdit && cellHasLocalDraft()) && document.documentElement.dataset.mpReading !== "1";
+  function resolve(cell) {
+    const wrap = cell.closest(".mp-table-wrap");
+    if (!wrap || tableRowDOMViews.get(wrap) !== v || !v.contentDOM.contains(cell)) return null;
+    const widget = tableRowDOMOwners.get(wrap);
+    const live = region()?.byId.get(widget?.region?.id);
+    if (!live || tableContaining(v.state,widget.rowFrom) !== live.data) return null;
+    const line = v.state.doc.lineAt(widget.rowFrom), table = live.data;
+    const col = Number(cell.dataset.mpCol), range = widget.ranges[col];
+    if (line.from !== widget.rowFrom || !Number.isInteger(col) || col < 0 || col >= table.cols ||
+        !range || Number(cell.dataset.mpRow) !== line.from ||
+        range[0] !== Number(cell.dataset.mpFrom) || range[1] !== Number(cell.dataset.mpTo)) return null;
+    return { table, row:line.number-v.state.doc.lineAt(table.from).number, col };
+  }
+  function valid(t) {
+    return v.dom.isConnected && writable() && v.state.doc===t.doc && region()?.epoch===t.epoch &&
+      v.state.selection.eq(t.selection) && tableContaining(v.state,t.table.from)===t.table;
+  }
+  function commit(t,start,axis,to) {
+    if (!valid(t)) return false;
+    const doc = t.doc, tb = t.table, head = doc.lineAt(tb.from).number;
+    const lines = Array.from({length:tb.rows.length+2}, (_,i)=>doc.line(head+i));
+    const before = lines.map(l=>l.text);
+    const from = axis==="row" ? start.row : start.col;
+    const output = planTableMove(before,axis,from,to,{ranges:cellRangesOf, prefix:s=>tableLead(s).q});
+    if (!output) return false;
+    const changes = [];
+    for (let i=0;i<lines.length;i++) {
+      if (output[i]!==before[i]) changes.push({from:lines[i].from,to:lines[i].to,insert:output[i]});
+    }
+    if (!changes.length) return false;
+    const changeSet = v.state.changes(changes), next = changeSet.apply(doc);
+    const newRow = axis==="row" ? to : start.row, newCol = axis==="col" ? to : start.col;
+    const oldCell = cellRangesOf(lines[start.row])[start.col];
+    const destination = cellRangesOf(next.line(head+newRow))[newCol];
+    if (!oldCell || !destination ||
+        doc.sliceString(...oldCell)!==next.sliceString(...destination)) return false;
+    // The hovered/dragged cell need not own the existing selection. Preserve
+    // outside/multi-range selections through CM's ordinary change mapping.
+    const sel=t.selection.main, level=v.state.field(tableSelectionField,false);
+    const active=v.state.field(activeCellField,false);
+    let owner=level || active;
+    if (!owner && t.selection.ranges.length===1 && sel.from>=tb.from && sel.to<=tb.to) {
+      const line=doc.lineAt(sel.head), cells=cellRangesOf(line);
+      const col=cells.findIndex(([a,b])=>sel.from>=a && sel.to<=b);
+      if (col>=0) owner={rowFrom:line.from,col};
+    }
+    const selectionSpec={};
+    let expectedOwner=null;
+    if (owner && owner.rowFrom>=tb.from && owner.rowFrom<=tb.to && t.selection.ranges.length===1) {
+      const at=(i)=>i===from?to:from<to&&i>from&&i<=to?i-1:to<from&&i>=to&&i<from?i+1:i;
+      const i=doc.lineAt(owner.rowFrom).number-head, j=owner.col;
+      const newLine=next.line(head+(axis==="row"?at(i):i)), k=axis==="col"?at(j):j;
+      const a=cellRangesOf(lines[i])[j], b=cellRangesOf(newLine)[k];
+      if (!a || !b || doc.sliceString(...a)!==next.sliceString(...b)) return false;
+      const kind=level?.kind || "cell";
+      let anchor=b[0], end=b[1];
+      if (kind==="row") {anchor=newLine.from;end=newLine.to;}
+      else if (kind==="table") {anchor=tb.from;end=next.line(head+lines.length-1).to;}
+      else if (sel.from>=a[0] && sel.to<=a[1]) {anchor=b[0]+sel.anchor-a[0];end=b[0]+sel.head-a[0];}
+      else if (active && !level) end=anchor;
+      if ((kind==="row" || kind==="table" || kind==="col") && sel.anchor>sel.head && anchor<end) [anchor,end]=[end,anchor];
+      selectionSpec.selection=EditorSelection.range(anchor,end);
+      expectedOwner={kind,rowFrom:newLine.from,col:k};
+      selectionSpec.effects=[setActiveCell.of(null),setMovedTableSel.of(expectedOwner)];
+    }
+    const tr = v.state.update({changes:changeSet,...selectionSpec,userEvent:"move.table",
+      annotations:isolateHistory.of("full")});
+    // Regular CM transaction filters remain authoritative, including image
+    // protection and read-only mode. Never dispatch the unfiltered ChangeSet.
+    if (!tr.docChanged || !tr.newDoc.eq(next)) return false;
+    const after = tableContaining(tr.state,tb.from);
+    if (!after || after.from!==tb.from || after.to!==next.line(head+lines.length-1).to ||
+        after.cols!==tb.cols || after.rows.length!==tb.rows.length) return false;
+    const permute=(items,i,j)=>{const result=items.slice();result.splice(j,0,result.splice(i,1)[0]);return result;};
+    if (axis==="col" && !permute(tb.aligns,from,to).every((a,i)=>after.aligns[i]===a)) return false;
+    const oldRendered=[tb.headerBlock,...tb.rows], newRendered=[after.headerBlock,...after.rows];
+    const rowOrder=axis==="row" ? permute(oldRendered,from-1,to-1) : oldRendered;
+    for (let i=0;i<rowOrder.length;i++) {
+      const cells=Array.from({length:tb.cols},(_,k)=>rowOrder[i].cells[k]??"");
+      const expected=axis==="col" ? permute(cells,from,to) : cells;
+      if (expected.some((value,k)=>value!==(newRendered[i].cells[k]??""))) return false;
+    }
+    if (expectedOwner) {
+      const actual=tr.state.field(tableSelectionField,false);
+      if (!actual || actual.rowFrom!==expectedOwner.rowFrom || actual.col!==expectedOwner.col ||
+          actual.kind!==expectedOwner.kind || sourceTableBlockRange(tr.state)!==null) return false;
+    }
+    v.dispatch(tr);
+    if (expectedOwner) v.focus();
+    return true;
+  }
+  const controller=attachTableGrips(v,{
+    resolve,
+    begin(start) {
+      if (!writable() || !v.dom.isConnected || region()?.epoch == null) return null;
+      return {doc:v.state.doc,epoch:region().epoch,table:start.table,selection:v.state.selection};
+    },
+    valid,commit,
+  });
+  return {destroy:()=>controller.destroy()};
+});
+
 const tablePointerMappings = new WeakMap();
 function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.elementFromPoint(event.clientX, event.clientY)) {
   const {clientX: x, clientY: y} = event;
@@ -5429,14 +5585,19 @@ const tableImeTailField = StateField.define({
     return value;
   },
 });
+const setMovedTableSel = StateEffect.define(); // owner coordinates in the reordered document
 const setTableSel = StateEffect.define(); // { kind, rowFrom, col } | null
 const tableSelectionField = StateField.define({
   create: () => null,
   update(value, tr) {
-    let v = value, explicit = false;
-    for (const e of tr.effects) if (e.is(setTableSel)) { v = e.value; explicit = true; }
+    let v = value, explicit = false, afterChange = false;
+    for (const e of tr.effects) {
+      if (e.is(setTableSel) || e.is(setMovedTableSel)) {
+        v = e.value; explicit = true; afterChange = e.is(setMovedTableSel);
+      }
+    }
     if (!v) return null;
-    if (tr.docChanged) {
+    if (tr.docChanged && !afterChange) {
       const rowFrom = tr.changes.mapPos(v.rowFrom, 1);
       const tables = tableTablesOf(tr.state);
       if (!tables.some((t) => rowFrom >= t.from && rowFrom <= t.to)) return null;   // 表没了/变形 ⇒ 收场
@@ -7377,7 +7538,7 @@ function markInHeadingSpan(spans, from, to) {
 
 const quotePrefixDecorations = [1, 2, 3].map(depth => Decoration.replace({ widget: new QuoteMarkWidget(depth) }));
 const hiddenInlineDelimiter = Decoration.replace({});
-function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)) {
+function inlineMarkRanges(state, marks) {
   const out = [];
   const tables = state.field(tableDataField, false) || [];
   const inTable = (pos) => tables.some((t) => pos >= t.from && pos <= t.to);   // 表格行走块级 widget，行内装饰必须让位
@@ -7463,7 +7624,18 @@ function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)
     }
     for (const [a, b] of mark.hides) out.push(hiddenInlineDelimiter.range(a, b));
   }
-  return Decoration.set(out, true);
+  return out;
+}
+
+function buildInlineMarkDecorations(state, marks = state.field(inlineMarksField)) {
+  return Decoration.set(inlineMarkRanges(state, marks), true);
+}
+
+function replaceInlineDecorationBand(value, state, from, to, marks) {
+  // Use the same source order as the full projection (including overlapping
+  // decorations with equal starts), and let RangeSet keep unaffected chunks.
+  return value.update({ filterFrom: from, filterTo: to, filter: () => false,
+    add: inlineMarkRanges(state, marks), sort: true });
 }
 
 const inlineMarkDependencies = [lineStylesField, inlineMarksField, tableDataField, tableSourceRangeField,
@@ -7483,21 +7655,49 @@ function patchInlineMarkDecorations(value, tr, marks) {
   for (const id of nextIndex.invalidated) {
     if ((nextIndex.byId.get(id) || oldIndex.byId.get(id))?.kind !== 'math') return null;
   }
-  // Underlines encode source coordinates in a DOM attribute and images retain
-  // their source region. Moving either requires publishing a new decoration.
+  // Underlines contain absolute DOM attributes and image widgets retain their
+  // region. Refresh their lines with the same projector used for the edited line.
   const currentLine = [];
+  const grows = after.doc.length > before.doc.length;
+  let prefixFrom = Infinity, prefixTo = -1, suffixFrom = Infinity, suffixTo = -1;
   for (const mark of marks) {
-    if (mark.to < plan.after.from) continue;
-    if (mark.from > plan.after.to) {
-      if (mark.uOnly || mark.image) return null;
+    if (mark.to < plan.after.from) {
+      if (mark.image) {
+        prefixFrom = Math.min(prefixFrom, mark.from);
+        prefixTo = Math.max(prefixTo, mark.to);
+      }
+    } else if (mark.from > plan.after.to) {
+      if (mark.uOnly || mark.image) {
+        // Removing text can invalidate many height decorations at once. Keep
+        // the established full projection for that transition, including undo.
+        if (!grows) return null;
+        suffixFrom = Math.min(suffixFrom, mark.from);
+        suffixTo = Math.max(suffixTo, mark.to);
+      }
     } else {
       if (mark.from < plan.after.from || mark.to > plan.after.to) return null;
       currentLine.push(mark);
     }
   }
-  const additions = buildInlineMarkDecorations(after, currentLine), add = [];
-  additions.between(plan.after.from, plan.after.to, (from, to, deco) => add.push(deco.range(from, to)));
-  return value.map(tr.changes).update({ filterFrom: plan.after.from, filterTo: plan.after.to, filter: () => false, add, sort: true });
+  let mapped = value.map(tr.changes);
+  if (suffixTo !== -1) {
+    // The former full rebuild refreshed even unmoved images with the current
+    // region object. Keep that binding. Rebuild entire lines to preserve the
+    // original order of nested ranges with equal starts. Each side of the edit
+    // needs at most one RangeSet update, regardless of the number of pictures.
+    for (const [start, end] of [[prefixFrom, prefixTo], [suffixFrom, suffixTo]]) {
+      if (end < 0) continue;
+      const from = after.doc.lineAt(start).from, to = after.doc.lineAt(end).to;
+      const band = [];
+      for (const mark of marks) {
+        if (mark.to < from || mark.from > to) continue;
+        if (mark.from < from || mark.to > to) return null;
+        band.push(mark);
+      }
+      mapped = replaceInlineDecorationBand(mapped, after, from, to, band);
+    }
+  }
+  return replaceInlineDecorationBand(mapped, after, plan.after.from, plan.after.to, currentLine);
 }
 
 const inlineMarkDecorations = StateField.define({
@@ -8734,7 +8934,10 @@ const clickToSource = EditorView.domEventHandlers({  mousedown(event, view) {
         top: shown.getBoundingClientRect().height ? shown.getBoundingClientRect().top : image.getBoundingClientRect().top,
         moved: false, serial: viewportIntent.serial(view), revision: r.revision, contextVersion: r.contextVersion };
       view.__mpRegionGesture = { phase: 'down', id: r.id, epoch: index.epoch, serial: viewportIntent.serial(view) };
-      return false;
+      return trackImageMove(view, event, r,
+        () => view.state.field(regionIndexField).byId.get(r.id),
+        () => syntaxTree(view.state).topNode,
+        changes => view.dispatch({ changes, userEvent: 'move.drop', annotations: isolateHistory.of('full') }));
     }
     /* 点击显式 Markdown 围栏的预览 = 进源码。和图表块同一套 click-vs-drag：
        mousedown 只记录，mouseup 时位移 ≤4px 才落位。图内链接不参与点击：
@@ -9400,7 +9603,7 @@ ${editorKaiRuleCss()}
   font-size: 10px; line-height: 12px;
 }
 /* 代码块观感对齐（终判差异清单：字号 −9%、行距收敛） */
-.cm-content .cm-line.mp-code { font-family: var(--mp-font-mono); font-size: 0.85em; line-height: 1.55; position: relative; }
+.cm-content .cm-line.mp-code { font-family: var(--mp-font-mono); font-size: 0.85em; --mp-code-token-size: 1em; line-height: 1.55; position: relative; }
 /* 【代码块底色·选区层·2026-11-13】与 .mp-quote 同族缺陷：行元素上的不透明底色会盖住
    CM6 原生选区层（drawSelection 的 .cm-selectionLayer，负 z-index）⇒ 选中代码块时
    只有块外/边缘看得到高亮，块内中段仍是代码底色。底色改由 ::after 画并放到 -2
@@ -10033,7 +10236,7 @@ const mdHighlight = HighlightStyle.define([
   { tag: t.url, color: "var(--mp-muted)", fontSize: "0.92em" },
   { tag: [t.processingInstruction, t.meta], color: "var(--mp-faint)" },
   { tag: t.quote, color: "var(--mp-muted)" },
-  { tag: t.monospace, fontFamily: "var(--mp-type-code, var(--mp-font-mono))", fontSize: "0.9em" },
+  { tag: t.monospace, fontFamily: "var(--mp-type-code, var(--mp-font-mono))", fontSize: "var(--mp-code-token-size, 0.9em)" },
   /* 代码围栏语法梯子（telari 六级，2.3.3 hljs 对齐） */
   { tag: t.keyword, color: "var(--mp-kw)" },
   { tag: t.string, color: "var(--mp-str)" },
@@ -11292,6 +11495,7 @@ function boot(content) {
         cellBackgroundClick,
         editorContentDragDisabled,
         tableCellClick,
+        tableReorderPlugin,
         tablePointerFreezeLifecycle, // 手势解冻：mouseup 微任务 + 失焦/取消/组字兜底
         searchCellFocus,
         /* 【文章版式】配方字段 + 研报章节编号行装饰（编号在装饰属性上，源码零改动）。 */
@@ -11637,6 +11841,7 @@ function boot(content) {
   window.mpEngine = {
     getValue: () => (view ? view.state.doc.toString() : ""),
     commands,
+    prepareSavedTableFonts,
     history: kind => historyCommand(kind === 'redo' ? redo : undo),
     documentSession: () => ({ epoch: view.state.field(regionIndexField).epoch, sourceRevision }),
     isComposing: () => cellComposing || !!view?.composing,

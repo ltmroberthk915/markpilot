@@ -20,6 +20,23 @@ function code(from, to) {
   return {kind:'code', form:'`', from, to, sourceOwned:true, content:null, context, data:{}};
 }
 
+test('a prefix deletion translates later regions and retires zero-length regions consumed at its boundary', async () => {
+  const f = await fixture([math(26, 31), code(9, 18)], true);
+  const [codeId, mathId] = f.initial.regions.map(r => r.id);
+  const shifted = f.edit([math(23, 28), code(6, 15)], {from:1, to:4});
+  assert.deepEqual(shifted.regions.map(r => r.id), [codeId, mathId]);
+  assert.deepEqual([...shifted.invalidated], []);
+  assert.equal(shifted.byId.get(codeId).revision, 0);
+  assert.equal(f.initial.byId.get(mathId).from, 26);
+
+  const boundary = await fixture([math(4, 4), code(4, 8)], true);
+  const [retained, retired] = boundary.initial.regions.map(r => r.id);
+  const atEnd = boundary.edit([math(1, 1), code(1, 5)], {from:1, to:4});
+  assert.equal(atEnd.byKind.get('code')[0].id, retained);
+  assert.notEqual(atEnd.byKind.get('math')[0].id, retired);
+  assert.ok(atEnd.invalidated.has(retired));
+});
+
 async function fixture(initialRows, ownsRows = false) {
   const [{EditorState, StateEffect, StateField}, {createRegionIndex}] = await modules;
   const replaceRows = StateEffect.define();

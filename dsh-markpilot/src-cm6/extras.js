@@ -14,7 +14,9 @@ import { codeBlockAt, quoteLead, scanFenceLines, codeBody, inFrontMatter, listMa
 import { EditorSelection } from '@codemirror/state';
 import { sourceFrontMatter } from './frontmatter.js';
 import { SearchQuery, getSearchQuery, setSearchQuery } from '@codemirror/search';
-import { reserveImageInsertion, captureImageDocument } from './image-insertion.js';
+import { reserveImageInsertion, reserveImageInsertionAt, captureImageDocument } from './image-insertion.js';
+import { inspectDrop, imageDropSurface, imageDropPlacement, droppedImageMarkdown } from './image-file-drop.js';
+import { syntaxTree } from '@codemirror/language';
 import { mathSourcePosition } from './math-source-map.js';
 import { collectImageRefs, decodeImageAttribute, scanSourceImageRefs } from './resource-images.js';
 import { renderInline, renderInlineSegment, codeSpanMarkers, inlineCodeSpans, hasUnescapedDollar, singleLineDisplayTex } from './inline-format.js';
@@ -5091,7 +5093,7 @@ export function installExtras(deps) {
   }
 
   // Shared image storage policy. The caller owns its queue, ticket and commit.
-  async function prepareImageFileSource(file, mode, origin, host, current) {
+  async function prepareImageFileSource(file, mode, origin, host, current, requireOwner = false) {
     const base64 = await fileToBase64(file);
     if (!base64) throw new Error('图片是空的');
     if (!await current()) return null;
@@ -5103,7 +5105,8 @@ export function installExtras(deps) {
       if (!origin?.filePath) warning = '文档还没保存到磁盘（Ctrl+S 保存后即可把图落盘到 assets/），本次已内联';
       else if (!host || typeof host.saveImageToAssets !== 'function') warning = 'assets 落盘失败：当前宿主不支持 saveImageToAssets，已改为内联';
       else try {
-        const r = await imageHostCall(host.saveImageToAssets({ docPath: origin.filePath, base64, mime, fileName: 'pasted-image.' + ext }));
+        const r = await imageHostCall(host.saveImageToAssets({ docPath: origin.filePath, base64, mime, fileName: 'pasted-image.' + ext,
+          ...(requireOwner ? {expectedDocumentId:origin.documentId} : {}) }));
         const rel = r && (r.relPath || r.rel);
         const bytes = Math.floor(base64.length * 3 / 4) - (base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0);
         if (r?.ok === true && rel && r.bytes === bytes) {
@@ -5119,12 +5122,12 @@ export function installExtras(deps) {
     return { src: inline, warning };
   }
 
-  function imageTargetError(view, range) {
+  function imageTargetError(view, range, sourceText) {
     if (view.state.readOnly) return '当前为阅读模式';
     if (!range) return '插入位置已变化';
     const head = range.head;
     if (tableSpanOf(view.state, view.state.doc.lineAt(head).number)) return '格内不能放图片，请粘到表格外';
-    if (inFrontMatter(view.state.doc.toString(), head)) return '光标在文档头部信息区，请移到正文再粘贴';
+    if (inFrontMatter(sourceText ?? view.state.doc.toString(), head)) return '光标在文档头部信息区，请移到正文再粘贴';
     if (codeBlockAt(view.state, head)) return '代码块内不能粘贴图片';
     const spans = view.state.field(mathSpansField, false)?.spans || [];
     if (spans.some(s => head >= s.from && (head < s.to || s.display && head === s.to))) return '公式内不能粘贴图片';
@@ -5390,6 +5393,113 @@ export function installExtras(deps) {
     return () => getView() === v && window.mpEngine === engine && engine.commands.valid(ticket, { source: false, intent: false });
   }
   const imageRequestCanceled = () => toast('插入位置或文档已变化，图片插入已取消');
+
+  // The desktop window owns file drops before CodeMirror's native drop handler.
+  // A fixed, pointer-transparent caret previews this exact CM position. The
+  // selection (including selected text elsewhere) remains unchanged.
+  let dropMarker = null, dropFrame = 0, dropTimer = 0, dropDoc = null, dropText = null;
+  function clearImageDrop() {
+    cancelAnimationFrame(dropFrame);
+    clearTimeout(dropTimer);
+    dropFrame = dropTimer = 0;
+    dropMarker?.remove();
+    dropMarker = dropDoc = dropText = null;
+  }
+  function imageDropHit(v, event) {
+    const pos = imageDropSurface(v, event);
+    if (pos == null || document.documentElement.dataset.mpReading === '1') return null;
+    if (dropDoc !== v.state.doc) { dropDoc = v.state.doc; dropText = dropDoc.toString(); }
+    const hit = imageDropPlacement(v, pos, event.clientY, syntaxTree(v.state).topNode);
+    return hit && !imageTargetError(v, EditorSelection.cursor(hit.pos), dropText) ? hit : null;
+  }
+  function previewImageDrop(event) {
+    const types = Array.from(event.dataTransfer.items || []).filter(i => i.kind === 'file').map(i => i.type);
+    if (!types.length || !types.every(t => imageExtension(t))) { clearImageDrop(); return 'copy'; }
+    const v = getView(), hit = imageDropHit(v, event);
+    if (!hit) { clearImageDrop(); return 'none'; }
+    cancelAnimationFrame(dropFrame);
+    dropFrame = requestAnimationFrame(() => {
+      if (getView() !== v || v.state.doc !== dropDoc) { clearImageDrop(); return; }
+      let left,top,width,height;
+      if (hit.kind === 'paragraph') {
+        const content = v.contentDOM.getBoundingClientRect(), scroll = v.scrollDOM.getBoundingClientRect();
+        left = Math.max(content.left,scroll.left); top = hit.markerY - 1;
+        width = Math.min(content.right,scroll.right) - left; height = 2;
+        if (width <= 0 || top < scroll.top || top >= scroll.bottom) { clearImageDrop(); return; }
+      } else {
+        const rect = v.coordsAtPos(hit.pos);
+        if (!rect || rect.bottom <= rect.top) { clearImageDrop(); return; }
+        left = rect.left; top = rect.top; width = 2; height = rect.bottom - rect.top;
+      }
+      if (!dropMarker) {
+        dropMarker = document.createElement('span');
+        dropMarker.setAttribute('aria-hidden','true');
+        dropMarker.className = 'mp-file-drop-caret';
+        dropMarker.style.cssText = 'position:fixed;pointer-events:none;width:2px;background:var(--mp-primary,currentColor);z-index:100';
+        document.body.appendChild(dropMarker);
+      }
+      dropMarker.dataset.kind = hit.kind;
+      Object.assign(dropMarker.style,{left:left+'px',top:top+'px',width:width+'px',height:height+'px'});
+    });
+    clearTimeout(dropTimer);
+    dropTimer = setTimeout(clearImageDrop, 750);
+    return 'copy';
+  }
+  function receiveImageDrop(event, files) {
+    clearImageDrop();
+    const batch = inspectDrop(files);
+    if (!batch) return false;
+    if (batch.error) { toast(batch.error); return true; }
+    if (!event.isTrusted || files.some(f => !window.mpHost?.pathForFile?.(f))) {
+      toast('请从文件管理器拖入本地图片'); return true;
+    }
+    const currentDocument = imageRequestOrigin();
+    if (!currentDocument) return true;
+    const v = getView(), placement = imageDropHit(v, event);
+    clearImageDrop();
+    if (!placement) { toast('请把图片拖到可编辑的正文位置'); return true; }
+    const ticket = reserveImageInsertionAt(v, placement.pos);
+    if (!ticket) { imageRequestCanceled(); return true; }
+    const mode = imageModeOf(v.state.doc.toString()), host = window.mpHost;
+    const originRequest = imageHostCall(host.docInfo()).catch(() => null);
+    const work = imageInsertionQueue.then(async () => {
+      const origin = await originRequest;
+      // Both filePath and documentId matter for unsaved documents and Save As.
+      const current = async () => {
+        if (!origin || origin.documentId == null || !currentDocument() || !ticket.current() || v.state.readOnly) return false;
+        const now = await imageHostCall(host.docInfo());
+        return currentDocument() && !!ticket.current() && !v.state.readOnly &&
+          now && now.documentId === origin.documentId && now.filePath === origin.filePath;
+      };
+      const parts = [], warnings = new Set();
+      // Check every real file as image content before persisting any of the batch.
+      // A Blob URL is only used for <img> decoding and is always revoked.
+      for (const file of batch.images) {
+        if (!await current()) { imageRequestCanceled(); return; }
+        const url = URL.createObjectURL(file), image = new Image();
+        try { image.src = url; await imageHostCall(image.decode()); }
+        finally { image.removeAttribute('src'); URL.revokeObjectURL(url); }
+      }
+      for (const file of batch.images) {
+        if (!await current()) { imageRequestCanceled(); return; }
+        const prepared = await prepareImageFileSource(file, mode, origin, host, current, true);
+        if (!prepared) { imageRequestCanceled(); return; }
+        parts.push('![](' + prepared.src + ')');
+        if (prepared.warning) warnings.add(prepared.warning);
+      }
+      if (!await current()) { imageRequestCanceled(); return; }
+      const issue = imageTargetError(v, ticket.current());
+      if (issue) { toast(issue); return; }
+      const md = droppedImageMarkdown(v.state.doc, ticket.current().from, placement.kind, parts, syntaxTree(v.state).topNode);
+      if (md == null) { imageRequestCanceled(); return; }
+      if (ticket.commit(md, 'input.drop'))
+        toast(warnings.size ? [...warnings].join('；') : '已插入 ' + parts.length + ' 张图片');
+    });
+    imageInsertionQueue = work.catch(e => toast('拖入图片失败：' + (e?.message || e)))
+      .finally(() => ticket.cancel());
+    return true;
+  }
+
 
   /** 【C2·单一语义】图片按钮只做一件事：弹**原生文件选择器**（壳侧 image:pick 现成，壳零改动）。
    *  取回的每张都走 insertImageFile ⇒ 策略 / assets 回落 / 字节守卫与粘贴**完全同源**。
@@ -6141,6 +6251,7 @@ export function installExtras(deps) {
         clearTimeout(outlineRefreshTimer);
         outlineRefreshTimer = setTimeout(refreshOutline, 150);
       })] : [])],
+    previewImageDrop, receiveImageDrop, clearImageDrop,
     toast, /* 【#38】块级命令的表内拒绝提示与引擎其他提示同一条通道（toolbar.js 调用） */
     toolbarClick, applyPalette, toggleOutline, refreshOutline, exportHtml, exportFolder, exportPdf, buildPrintHtml: buildPluginPrintHtml, copyRich, copyTable, tableOp, setAlign, alignAt, about, help, shortcutDialog, rebindKeys, PALETTES,
     /* 【发布面·2026-11-25】面板/复制/草稿的唯一出口（预览与草稿同源；wechat 原生菜单也走这里）。 */

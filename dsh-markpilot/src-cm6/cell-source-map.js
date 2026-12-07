@@ -1,5 +1,11 @@
 import { inlineBreaks } from './inline-format.js';
 
+// A display-only cell needs the same pipe decoding without a per-character
+// offset map. Editing still needs the original UTF-16 boundaries below.
+export function displayCellText(source) {
+  return source.replaceAll('\\|', '|');
+}
+
 // The static renderer works in the Markdown coordinates after decoding pipes.
 // All offsets are UTF-16 boundaries, matching EditorState and DOM Range.
 export function mappedCellSource(source) {

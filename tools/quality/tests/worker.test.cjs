@@ -21,15 +21,37 @@ test('raw wire roundtrip preserves buffers/properties and rejects incompatible o
 test('fresh ready trees preserve nested-language positions without mutating a prior mixed tree',async()=>{
  const {createRawTreeCodec,createReadyPartial}=await modules,codec=createRawTreeCodec(common),parser=markdownLanguage.parser;
  const js=StreamLanguage.define(requireEngine('@codemirror/legacy-modes/mode/javascript').javascript);
- const text='😀\n\n```js\nconst answer = 42;\n```\n',wire=codec.encode(parser.parse(text),parser.nodeSet);
+ const text='😀\n\n```js\nconst answer = 42;\n```\n';
+ const packet=codec.encodeTransfer(parser.parse(text),parser.nodeSet);
+ const wire=structuredClone(packet,{transfer:[packet.records.buffer,packet.words.buffer]});
  const base=new Language(markdownLanguage.data,parser.configure({wrap:(_inner,input)=>createReadyPartial({wire,nodeSet:parser.nodeSet,codec,inputLength:input.length})}),[],markdownLanguage.name);
  const actual=markdown({base,codeLanguages:()=>js}).language.parser;
  const reference=markdown({base:markdownLanguage,codeLanguages:()=>js}).language.parser;
- const signature=tree=>Array.from({length:text.length+1},(_,pos)=>{const nodes=[];for(let n=tree.resolveInner(pos,1);n;n=n.parent)nodes.push([n.name,n.from,n.to]);return nodes;});
+ const signature=tree=>Array.from({length:text.length+1},(_,pos)=>[-1,1].map(side=>{const nodes=[];for(let n=tree.resolveInner(pos,side);n;n=n.parent)nodes.push([n.name,n.from,n.to]);return nodes;}));
  const first=actual.parse(text),before=signature(first);assert.deepEqual(before,signature(reference.parse(text)));assert.notEqual(first.resolveInner(text.indexOf('answer')+1,1).name,'CodeText','the fixture must really mount JavaScript');
  assert.throws(()=>codec.encode(first,parser.nodeSet),/per-node/);
  const second=actual.parse(text);assert.notEqual(first,second);assert.deepEqual(signature(first),before);assert.deepEqual(signature(second),before);
  const partial=createReadyPartial({wire,nodeSet:parser.nodeSet,codec,inputLength:text.length});partial.stopAt(8);partial.stopAt(5);assert.throws(()=>partial.stopAt(6),/forward/);assert.equal(partial.advance().length,text.length);assert.equal(partial.parsedPos,text.length);
+});
+
+test('transfer owns its buffers and reconstructs fresh raw nodes with the same positions and properties', async () => {
+ const {createRawTreeCodec} = await modules;
+ const codec = createRawTreeCodec(common), parser = markdownLanguage.parser;
+ const text = ('> *Hello* [World](https://example.invalid)\n\n').repeat(80);
+ const source = parser.parse(text);
+ const tree = new Tree(source.type, source.children, source.positions, source.length,
+   [[NodeProp.lookAhead, 80], [NodeProp.contextHash, -17]]);
+ const original = codec.encode(tree, parser.nodeSet);
+ const packet = codec.encodeTransfer(tree, parser.nodeSet);
+ const sent = structuredClone(packet, {transfer: [packet.records.buffer, packet.words.buffer]});
+ assert.equal(packet.records.byteLength, 0);
+ assert.deepEqual(codec.encode(tree, parser.nodeSet), original);
+ const first = codec.decode(sent, parser.nodeSet), second = codec.decode(sent, parser.nodeSet);
+ assert.notEqual(first.children, second.children);
+ assert.deepEqual(codec.encode(first, parser.nodeSet), original);
+ assert.deepEqual(codec.encode(second, parser.nodeSet), original);
+ assert.throws(() => codec.decode({...sent, records: sent.records.subarray(0, sent.records.length - 1)}, parser.nodeSet));
+ assert.throws(() => codec.decode({...sent, records: new Float64Array([-1, 10, 8]), words: new Uint16Array(4)}, parser.nodeSet), /Truncated/);
 });
 
 test('actual Worker callbacks isolate retired instances in readable/minified code, with a discriminating negative control',async t=>{

@@ -10,7 +10,22 @@ function generate(){
  const begin=text.indexOf('    getViewport(bias, scrollTarget) {'),end=text.indexOf('    mapViewport(viewport, changes) {',begin);
  assert(begin>0&&end>begin);const original=text.slice(begin,end);assert.equal(original.split('1000 /* VP.Margin */').length-1,5);
  const patched=original.replace('    getViewport(bias, scrollTarget) {','    getViewport(bias, scrollTarget) {\n        const margin = this.state.facet(viewportMargin);').replaceAll('1000 /* VP.Margin */','margin');
- text=text.slice(0,begin)+patched+text.slice(end);
+ // An opening rich viewport may have too little mounted text for consecutive
+ // movements. Reinvest the unavailable leading margin below the viewport.
+ // At the document start, cover up to one screen beyond the visible area.
+ // Taper the extra lead as leading space becomes available. Reveals and upward travel keep their budget.
+ const bounds='        let { visibleTop, visibleBottom } = this;';
+ const tail='visibleBottom + (1 - marginTop) * margin, QueryType.ByHeight';
+ assert.equal(patched.split(bounds).length,2);
+ assert.equal(patched.split(tail).length,2);
+ const buffered=patched.replace(bounds,bounds+
+   '\n        let openingLead = 0;'+
+   '\n        if (margin < 1000 && !scrollTarget && bias >= 0 && !this.printing && visibleBottom > 0) {'+
+   '\n            const unused = Math.max(0, marginTop * margin - Math.max(0, visibleTop));'+
+   '\n            marginTop -= unused / margin;'+
+   '\n            openingLead = Math.max(0, Math.min(3 * unused, visibleBottom - visibleTop - margin));'+
+   '\n        }').replace(tail,'visibleBottom + (1 - marginTop) * margin + openingLead, QueryType.ByHeight');
+ text=text.slice(0,begin)+buffered+text.slice(end);
  const updateAnchor='        if (scrollTarget && (scrollTarget.range.head < viewport.from || scrollTarget.range.head > viewport.to) ||';
  assert.equal(text.split(updateAnchor).length-1,1);
  text=text.replace(updateAnchor,'        if (update.startState.facet(viewportMargin) !== this.state.facet(viewportMargin) ||\n            scrollTarget && (scrollTarget.range.head < viewport.from || scrollTarget.range.head > viewport.to) ||');
@@ -91,6 +106,14 @@ function generate(){
  text=text.replace(heightBranch,'        if (!force && !this.outdated && (!measured || !measured.more || measured.from > offset + this.length)) return this;\n'+heightBranch);
  text=require('./codemirror-covered-wheel.cjs').patchCoveredWheel(text);
  text=require('./codemirror-height-windows.cjs').patchHeightComparison(text);
+ // The content box was read earlier in the same synchronous measure pass.
+ // Keep each ancestor clip and every new measure pass independent.
+ assert.equal(text.split("function visiblePixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();").length,2);
+ text=text.replace("function visiblePixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();","function visiblePixelRange(dom, paddingTop, rect) {");
+ assert.equal(text.split("function fullPixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();").length,2);
+ text=text.replace("function fullPixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();","function fullPixelRange(dom, paddingTop, rect) {");
+ assert.equal(text.split("(this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop);").length,2);
+ text=text.replace("(this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop);","(this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop, domRect);");
  return{pkg,text,license:fs.readFileSync(path.join(upstream,'LICENSE'))};
 }
 function main(){

@@ -9,17 +9,20 @@ const lowerBound = (rows, pos) => {
   return lo;
 };
 
-// A single insertion shifts starts on its right and ends strictly past it.
-// Each mapping is injective, so a complete match of an unambiguous index
-// retains every identity, including regions whose contents or context changed.
-function insertionPriors(previous, rawRegions, changes) {
+// Insertion shifts starts on its right and ends strictly past it. A deletion
+// strictly before every region translates all endpoints equally. Each mapping
+// is injective, so a complete match can retain every unambiguous identity.
+function shiftedPriors(previous, rawRegions, changes) {
   if (!previous?.uniqueKeys || !changes || previous.regions.length !== rawRegions.length) return null;
   let at = -1, size = 0;
   changes.iterChangedRanges((a, b, c, d) => {
-    size = at === -1 && a === b && a === c ? d - c : 0;
+    const firstEdit = at === -1 && a === c;
+    if (firstEdit && a === b) size = d - c;
+    else if (firstEdit && c === d && b < previous.regions[0]?.from) size = a - b;
+    else size = 0;
     at = a;
   });
-  if (!(size > 0)) return null;
+  if (!size) return null;
   const matches = (raw, prior) => prior && (prior.form || '') === (raw.form || '') &&
     !!prior.sourceOwned === !!raw.sourceOwned &&
     prior.from + (prior.from >= at ? size : 0) === raw.from &&
@@ -102,7 +105,7 @@ export function createRegionIndex(readRegions, dependencies = [], ownsRows = fal
     const epoch = previous?.epoch ?? ++nextEpoch;
     let nextId = previous?.nextId ?? 0;
     const rawRegions = readRegions(state, previous, tr);
-    const matched = insertionPriors(previous,rawRegions,changes);
+    const matched = shiftedPriors(previous,rawRegions,changes);
     const {priors,uniqueKeys} = matched ? {priors:null,uniqueKeys:true} : keyedPriors(rawRegions,previous,changes);
     const invalidated = new Set();
     // An owning reader hands off a fresh array of new plain drafts and existing immutable regions.

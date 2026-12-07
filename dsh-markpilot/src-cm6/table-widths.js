@@ -25,6 +25,7 @@ function liveMembers(group) {
 function members(group) { return liveMembers(group).filter(m => m.source() === group.signature); }
 function inputKey(group) { return JSON.stringify([group.signature,group.generation,group.avail]); }
 function current(group, token) {
+  if (group.members.size < group.rowCount) return false;
   if (document.fonts?.status === "loading") return false;
   const rows = members(group);
   if (group.registry.get(group.key) !== group || group.token !== token || rows.length !== group.rowCount ||
@@ -32,10 +33,17 @@ function current(group, token) {
   return true;
 }
 function apply(group, vector, fallback = false) {
-  for (const member of (fallback ? liveMembers(group) : members(group))) {
+  // One fitted row may publish to every mounted row. Later fits in the same
+  // measurement write can discard already-published members before DOM checks.
+  const targets = [];
+  for (const member of group.members.values()) {
     const prior = member.applied;
     if (prior && prior.width === group.avail && prior.generation === group.generation &&
         prior.vector.length === vector.length && prior.vector.every((v, i) => v === vector[i])) continue;
+    if (member.valid() && member.table.isConnected && (fallback || member.source() === group.signature))
+      targets.push(member);
+  }
+  for (const member of targets.sort((a,b) => a.ordinal-b.ordinal)) {
     member.apply(vector);
     member.applied = { width: group.avail, generation: group.generation, vector };
   }
@@ -72,11 +80,15 @@ export function registerTableWidths(view, options) {
       }
       g.baseline=baseline;
       if(typeof source!=="string") { abort(g); g.current=null; apply(g,baseline,true); return true; }
-      const frozen=liveMembers(g).some(m=>m.active());
+      // Activity matters for retaining an old source's width vector or starting
+      // a fresh trial. A pending trial still checks all live rows before reading.
+      const maySchedule = !g.pending && !g.raf && g.attempted !== inputKey(g);
+      const needsActive = maySchedule || (g.current && g.current.signature !== g.signature);
+      const frozen = needsActive && liveMembers(g).some(m=>m.active());
       const cached=g.current && (g.current.signature===g.signature || frozen);
       if(!cached) g.current=null;
       apply(g,cached?g.current.vector:baseline,!cached);
-      if(!frozen) request(g);
+      if(maySchedule && !frozen) request(g);
       return true;
     },
     dispose() {

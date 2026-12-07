@@ -35,6 +35,27 @@ internal static class FileWorker {
   }
   private static readonly Dictionary<string,Stage> Stages=new Dictionary<string,Stage>();
   private static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
+  // The transaction handler selects the actual outcome. The legacy serializer
+  // and the short success response both use the very same immutable objects.
+  private static class Success {
+    internal static readonly object NewFile=new {ok=true,phase="prepared",existed=false};
+    internal static readonly object ExistingFile=new {ok=true,phase="prepared",existed=true};
+    internal static readonly object Aborted=new {ok=true,phase="aborted"};
+    internal static readonly object Committed=new {ok=true,phase="committed",backupRetained=false};
+    internal static readonly object WithBackup=new {ok=true,phase="committed",backupRetained=true};
+
+    // The fast reader has already verified that request contains only digits.
+    internal static string Reply(string request,object actual) {
+      string result;
+      if(ReferenceEquals(actual,NewFile)) result="{\"ok\":true,\"phase\":\"prepared\",\"existed\":false}";
+      else if(ReferenceEquals(actual,ExistingFile)) result="{\"ok\":true,\"phase\":\"prepared\",\"existed\":true}";
+      else if(ReferenceEquals(actual,Aborted)) result="{\"ok\":true,\"phase\":\"aborted\"}";
+      else if(ReferenceEquals(actual,Committed)) result="{\"ok\":true,\"phase\":\"committed\",\"backupRetained\":false}";
+      else if(ReferenceEquals(actual,WithBackup)) result="{\"ok\":true,\"phase\":\"committed\",\"backupRetained\":true}";
+      else return null;
+      return "{\"request\":\""+request+"\",\"result\":"+result+"}";
+    }
+  }
   private static string NativePath(string path) {
     string full=Path.GetFullPath(path);
     return full.StartsWith(@"\\?\") ? full : full.StartsWith(@"\\") ? @"\\?\UNC\"+full.Substring(2) : @"\\?\"+full;
@@ -83,14 +104,14 @@ internal static class FileWorker {
         using(var f=new FileStream(NativePath(s.Temp),FileMode.CreateNew,FileSystemRights.Read|FileSystemRights.Write,FileShare.None,4096,FileOptions.None,acl)) { }
       } else { using(var f=new FileStream(NativePath(s.Temp),FileMode.CreateNew,FileAccess.Write,FileShare.None)) { } }
       Stages.Add(id,s);
-      return new { ok=true, phase="prepared", existed=s.Existed };
+      return s.Existed ? Success.ExistingFile : Success.NewFile;
     }
     Stage entry;
     if(!Stages.TryGetValue(id,out entry)) throw new IOException("Unknown stage");
     if(action=="abort") {
       if(entry.Recovery) return new {ok=false,phase="recovery",preserveTemp=true,temp=entry.Temp,backup=entry.Backup};
       if(File.Exists(NativePath(entry.Temp))) File.Delete(NativePath(entry.Temp));
-      Stages.Remove(id); return new {ok=true,phase="aborted"};
+      Stages.Remove(id); return Success.Aborted;
     }
     if(action!="commit" || entry.Recovery) throw new IOException("Invalid stage command");
     // Do not merge through failures or relax ACL errors. A unique backup is
@@ -128,21 +149,71 @@ internal static class FileWorker {
     }
     Stages.Remove(id);bool backupRetained=false;
     try { if(File.Exists(NativePath(entry.Backup))) File.Delete(NativePath(entry.Backup)); } catch { backupRetained=true; }
-    return new {ok=true,phase="committed",backupRetained=backupRetained};
+    return backupRetained ? Success.WithBackup : Success.Committed;
   }
-  private static void Main() {
+  private static void Main(string[] args) {
     AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling",false);
     AppContext.SetSwitch("Switch.System.IO.BlockLongPaths",false);
     Console.InputEncoding=new UTF8Encoding(false);Console.OutputEncoding=new UTF8Encoding(false);
+    bool desktopJson=args.Length==1 && args[0]=="--fast-json";
     string line;
     while((line=Console.ReadLine())!=null) {
       string request="";
       try {
-        var cmd=Json.Deserialize<Dictionary<string,object>>(line);request=Str(cmd,"request");
-        Console.WriteLine(Json.Serialize(new {request=request,result=Handle(cmd)}));
+        var canonical=desktopJson ? HostFileRequests.Read(line) : null;
+        var cmd=canonical ?? Json.Deserialize<Dictionary<string,object>>(line);
+        request=Str(cmd,"request");
+        var result=Handle(cmd);
+        string reply=canonical==null ? null : Success.Reply(request,result);
+        Console.WriteLine(reply ?? Json.Serialize(new {request=request,result=result}));
       } catch(Exception error) { var conflict=error as Conflict;Console.WriteLine(Json.Serialize(new {request=request,result=new {ok=false,error=error.Message,code=conflict==null?"MP_REPLACE_FAILED":conflict.Code,phase="failed",preserveTemp=false}})); }
       Console.Out.Flush();
     }
     // EOF/parent exit never deletes a staged draft or a recovery backup.
+  }
+}
+
+// Narrow recognizer for the exact JSON.stringify({...command,request}) wire shape.
+// Other ordering, escape forms, fields, numeric representations and paths use the original reader.
+internal static class HostFileRequests {
+  // Initialize the schema only after the first line has arrived.
+  static HostFileRequests() {}
+  private const string Id = @"(?<id>[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})";
+  private const string Receipt = @"""request"":""(?<request>[1-9][0-9]{0,14})""\}\z";
+  // In a JSON string a drive separator is two backslashes. Escaped quotes, UNC,
+  // verbatim/extended paths, control characters and surrogate code units fall back.
+  private const string PathText = @"[A-Za-z]:\\\\(?>(?:[^""\\\x00-\x1F\uD800-\uDFFF]|\\\\)*)";
+  private static Regex Schema(string pattern) {
+    return new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, TimeSpan.FromMilliseconds(100));
+  }
+  private static readonly Regex Stage = Schema(
+    @"\A\{""action"":""prepare"",""id"":""" + Id +
+    @""",""target"":""(?<target>" + PathText + @")"",""temp"":""(?<temp>" + PathText +
+    @")"",""backup"":""(?<backup>" + PathText + @")"",""expected"":\{""exists"":" +
+    @"(?:(?<exists>true),""sha256"":""(?<prior>[a-f0-9]{64})""|false,""sha256"":null)\}," +
+    @"""output"":\{""bytes"":(?<size>0|[1-9][0-9]{0,9}),""sha256"":""(?<next>[a-f0-9]{64})""\}," + Receipt);
+  private static readonly Regex End = Schema(
+    @"\A\{""action"":""(?<action>commit|abort)"",""id"":""" + Id + @"""," + Receipt);
+
+  internal static Dictionary<string,object> Read(string line) {
+    if (line.Length > 32768) return null;
+    bool prepare = line.StartsWith("{\"action\":\"prepare\",", StringComparison.Ordinal);
+    Match m;
+    try { m = (prepare ? Stage : End).Match(line); }
+    catch (RegexMatchTimeoutException) { return null; }
+    if (!m.Success) return null;
+    var g=m.Groups;
+    var command=new Dictionary<string,object> {
+      {"action",prepare ? "prepare" : g["action"].Value},{"id",g["id"].Value},{"request",g["request"].Value}
+    };
+    if (!prepare) return command;
+    int bytes;
+    if (!Int32.TryParse(g["size"].Value, System.Globalization.NumberStyles.None,
+        System.Globalization.CultureInfo.InvariantCulture,out bytes)) return null;
+    foreach(string key in new[]{"target","temp","backup"}) command[key]=g[key].Value.Replace(@"\\",@"\");
+    bool exists=g["exists"].Success;
+    command["expected"]=new Dictionary<string,object> {{"exists",exists},{"sha256",exists ? g["prior"].Value : null}};
+    command["output"]=new Dictionary<string,object> {{"bytes",bytes},{"sha256",g["next"].Value}};
+    return command;
   }
 }
