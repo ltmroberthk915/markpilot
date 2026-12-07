@@ -106,3 +106,24 @@ test('cell pointer endpoints retain source offsets through text, padding and mat
   assert.equal(textHits,3);
 });
 
+test('a plain drag label uses the shaped advances and falls back outside its line', () => {
+  const position = Function('mathGeometryVersion',declaration('plainCellDragOffset')+';return plainCellDragOffset;')(1);
+  const node={nodeType:3,length:2,data:'讲五'};
+  let left=100, width=80, reads=0, wraps=false;
+  const cell={firstChild:node,getBoundingClientRect:()=>({left,top:10,width,height:45}),
+    ownerDocument:{fonts:{status:'loaded'},createRange:()=>({
+      setStart(n,k){assert.equal(n,node);this.i=k;},setEnd(){},
+      getBoundingClientRect(){reads++;const x=left+10+this.i*16,y=15+(wraps?16*this.i:0);
+        return {left:x,right:x+16,width:16,top:y,bottom:y+16};}
+    })}};
+  const cache=new WeakMap();
+  assert.equal(position(cell,116,19,cache),0);
+  assert.equal(position(cell,122,19,cache),1);
+  left+=20;
+  assert.equal(position(cell,159,19,cache),2);
+  assert.equal(position(cell,159,34,cache),null);
+  assert.equal(reads,2);
+  wraps=true;width=20;
+  assert.equal(position(cell,145,19,cache),null);
+});
+

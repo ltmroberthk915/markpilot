@@ -3664,6 +3664,35 @@ const tableReorderPlugin = ViewPlugin.define(v => {
 });
 
 const tablePointerMappings = new WeakMap();
+// During one drag, a short, plain LTR label can resolve repeated pointer
+// positions from its actual shaped glyph boxes. Wrapped or formatted cells,
+// unloaded fonts and points outside the measured line use native hit testing.
+function plainCellDragOffset(cell, x, y, cache) {
+  const node = cell.firstChild;
+  if (!node || node.nodeType !== 3 || node.nextSibling || !node.length || node.length > 32 ||
+      !/^[A-Za-z0-9\u3400-\u9fff]+$/.test(node.data)) return null;
+  const box = cell.getBoundingClientRect(), doc = cell.ownerDocument;
+  let run = cache.get(cell);
+  if (!run || run.node !== node || run.width !== box.width || run.height !== box.height ||
+      run.generation !== mathGeometryVersion) {
+    if (doc.fonts.status !== 'loaded') return null;
+    run = {node,width:box.width,height:box.height,generation:mathGeometryVersion,mid:[]};
+    cache.set(cell,run);
+    const range = doc.createRange();
+    for (let i=0; i<node.length; i++) {
+      range.setStart(node,i); range.setEnd(node,i+1);
+      const r = range.getBoundingClientRect(), mid = (r.left+r.right)/2-box.left;
+      if (!r.width || (i && (Math.abs(r.top-box.top-run.top)>.1 || mid <= run.mid[i-1]))) {
+        run.mid.length=0; break;
+      }
+      run.top = r.top-box.top; run.bottom = r.bottom-box.top;
+      run.mid.push(mid);
+    }
+  }
+  if (!run.mid.length || y < box.top+run.top || y > box.top+run.bottom) return null;
+  const i = run.mid.findIndex(mid => x-box.left < mid);
+  return i < 0 ? node.length : i;
+}
 function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.elementFromPoint(event.clientX, event.clientY), detail = null) {
   const {clientX: x, clientY: y} = event;
   const cell = target?.closest('.mp-row [data-mp-from]');
@@ -3681,6 +3710,10 @@ function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.ele
   const formula = target.closest('.mp-cm6-math');
   if (detail) detail.interior = !!formula;
   let offset = formula ? renderedCellPointerTarget(cell, x, y) : null;
+  if (!formula && detail?.plainCells) {
+    offset = plainCellDragOffset(cell,x,y,detail.plainCells);
+    if (offset != null) detail.interior = offset > 0 && offset < cell.firstChild.length;
+  }
   if (offset == null) {
     const hit = cell.ownerDocument.caretRangeFromPoint(x, y);
     const node = hit?.startContainer;
@@ -3723,7 +3756,7 @@ function continueTableSelection(owner, event, anchor, head) {
   let x = event.clientX, y = event.clientY, frame = 0, lastSelection = owner.state.selection;
   let pendingHead = null, settleFrame = 0, publishedAt = performance.now();
   const tint = owner.plugin(cellDragTint);
-  const pointerDetail = {interior:false};
+  const pointerDetail = {interior:false,plainCells:new WeakMap()};
   function publish(pos = pendingHead) {
     cancelAnimationFrame(settleFrame);
     settleFrame = 0;
@@ -11615,6 +11648,11 @@ function boot(content) {
         imageAtomicRanges, // 【图片】长 data URI 的图当原子区间（方向键整块跳过）
         mathPointerSelectionSnap, // 【公式】指针/键盘选区跨公式边界时整块吸附（Shift+点击豁免）
         renderedTableSelection, tableWidgetSource, cellDragTint,
+        EditorView.widgetDrawsSelection.compute([tablePointerFreezeField, "selection"], state => {
+          if (!state.field(tablePointerFreezeField)?.cellDrag || state.selection.main.empty) return false;
+          const range = state.selection.main, table = tableContaining(state, range.from);
+          return !!table && range.to <= table.to;
+        }),
         tableDecorations, // 表格投影：Excel 式格内编辑；无格归属的 separator 原生选区显示源码
         cellBackgroundClick,
         editorContentDragDisabled,

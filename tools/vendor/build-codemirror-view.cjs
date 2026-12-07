@@ -35,6 +35,17 @@ function generate(){
  const anchor='class ViewState {';assert.equal(text.split(anchor).length-1,1);text=text.replace(anchor,declaration+anchor);
  const publicAnchor='EditorView.scrollMargins =';assert.equal(text.split(publicAnchor).length-1,1);
  text=text.replace(publicAnchor,'EditorView.viewportMargin = viewportMargin;\n'+publicAnchor);
+ // A block widget may supply its own range highlight during a pointer gesture.
+ // Keep the real selection and DOM synchronization. Skip only the two painted
+ // layers while their rectangles would refer to the edges of replaced text.
+ const layerStart=text.indexOf('const cursorLayer ='), layerEnd=text.indexOf('class: "cm-selectionLayer"',layerStart);
+ assert(layerStart>0 && layerEnd>layerStart);
+ let layers=text.slice(layerStart,layerEnd);
+ const markers='    markers(view) {', updater='    update(update, dom) {';
+ assert.equal(layers.split(markers).length,3);assert.equal(layers.split(updater).length,3);
+ layers=layers.replaceAll(markers,markers+'\n        if (view.state.facet(widgetDrawsSelection)) return [];')
+   .replaceAll(updater,updater+'\n        const own = update.state.facet(widgetDrawsSelection);\n        if (own || update.startState.facet(widgetDrawsSelection)) return own !== update.startState.facet(widgetDrawsSelection);');
+ text=text.slice(0,layerStart)+'const widgetDrawsSelection = EditorView.widgetDrawsSelection = Facet.define({combine: values => values.includes(true)});\n'+layers+text.slice(layerEnd);
  // Only an undecorated line represents the base typography used to estimate
  // unmeasured rows. A short heading or code line can be twice as tall. When
  // no such line is mounted, use upstream's neutral measurement element.

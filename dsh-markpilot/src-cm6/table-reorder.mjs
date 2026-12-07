@@ -113,6 +113,15 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
   function cellAtPointer(el,x,y) {
     const direct = cellAt(el);
     if (direct) return direct;
+    const tableBar = el?.closest?.('.mp-table-bar');
+    if (tableBar && !el.closest('button,[role="button"],input')) {
+      const bottom = tableBar.getBoundingClientRect().bottom;
+      if (y >= bottom-12 && y <= bottom) {
+        const header = cellAt(doc.elementFromPoint(x,bottom+6));
+        if (header?.tagName === 'TH' && Math.abs(header.getBoundingClientRect().top-bottom) <= 6) return header;
+      }
+      return null;
+    }
     if (el !== view.contentDOM && el !== view.scrollDOM && el !== view.dom &&
         !el?.matches?.('.mp-table-wrap,table.mp-row,table.mp-row > tbody,table.mp-row tr')) return null;
     const neighbor = cellAt(doc.elementFromPoint(x+rowRailWidth,y));
@@ -140,19 +149,35 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
     hoverBox = box;
     const table = cell.closest('table').getBoundingClientRect();
     const area=clip();
+    const header = cell.tagName === 'TH';
+    layer.style.zIndex = header ? '49' : '44';
     const place = (button,x,y,height) => {
       const left = Math.max(area.left, Math.min(area.right-20, x));
       let top = Math.max(area.top, Math.min(area.bottom-height, y));
       const under = doc.elementFromPoint?.(left+10,top+height/2);
       const toolbar = under?.closest?.('.mp-table-bar,.mp-toolbar,.mp-menu,[role="dialog"]');
-      if (toolbar) {
+      const headerGrip = button === col && header;
+      if (headerGrip) {
+        // The capsule may cover the bar's blank lower border. Keep actual
+        // toolbar commands available even when just one side of the grip overlaps.
+        const bar = view.dom.querySelector('.mp-table-bar');
+        if (bar && bar.getBoundingClientRect().bottom > top) {
+          for (const action of bar.querySelectorAll('button')) {
+            const r = action.getBoundingClientRect();
+            if (r.left < left+20 && r.right > left && r.top < top+height && r.bottom > top) {
+              top = Math.max(top,bar.getBoundingClientRect().bottom); break;
+            }
+          }
+        }
+      }
+      if (toolbar && !(headerGrip && toolbar.matches('.mp-table-bar'))) {
         if (button !== col || !toolbar.matches('.mp-table-bar,.mp-toolbar')) return;
         top = Math.max(top, toolbar.getBoundingClientRect().bottom);
         if (top+height > Math.min(area.bottom,box.bottom)) return;
       }
       button.style.left = left+'px'; button.style.top = top+'px';
       buttonBoxes.set(button,{left,top,height});
-      const underPointer = pointerX >= left && pointerX < left+20 && pointerY >= top && pointerY < top+height &&
+      const underPointer = !headerGrip && pointerX >= left && pointerX < left+20 && pointerY >= top && pointerY < top+height &&
         (button !== row || pointerX > table.left+1);
       button.style.pointerEvents = underPointer ? 'none' : 'auto';
       if (underPointer) protectedGrip = {button,left,top,height};
