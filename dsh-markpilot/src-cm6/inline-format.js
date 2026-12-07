@@ -203,6 +203,17 @@ export function renderInlineSegment(value, options = {}, base = 0) {
     const html = escapeText(source.slice(from, to));
     return html && options.cellOffsets ? '<span data-mp-text-from="' + (base + from) + '">' + html + '</span>' : html;
   };
+  // A single-dollar atom filling the entire segment has no surrounding
+  // Markdown nodes. Use the same source interval, callback and literal
+  // fallback as the general SourceMath node below.
+  if (options.tableAtom && source.length > 2 && source.length <= 256 && source[0] === '$' &&
+      source.endsWith('$') && source.indexOf('$', 1) === source.length - 1 &&
+      source[source.length - 2] !== '\\' && !/[<\r\n]/.test(source)) {
+    const tex = source.slice(1, -1);
+    if (tex.trim())
+      return options.math?.(tex, false, { from: base, to: base + source.length })
+        ?? textAt(0, source.length);
+  }
   if (!/[\*_~`$\\<!\[]/.test(source)) return base ? textAt(0, source.length) : escapeText(source);
   const out = [], root = treeOf(source).topNode;
   const stack = [{ child: root.firstChild, pos: 0, end: source.length, close: '' }];

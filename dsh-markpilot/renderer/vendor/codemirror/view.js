@@ -6311,8 +6311,7 @@ class DecorationComparator {
     }
 }
 
-function visiblePixelRange(dom, paddingTop) {
-    let rect = dom.getBoundingClientRect();
+function visiblePixelRange(dom, paddingTop, rect) {
     let doc = dom.ownerDocument, win = doc.defaultView || window;
     let left = Math.max(0, rect.left), right = Math.min(win.innerWidth, rect.right);
     let top = Math.max(0, rect.top), bottom = Math.min(win.innerHeight, rect.bottom);
@@ -6344,8 +6343,7 @@ function inWindow(elt) {
     return rect.left < win.innerWidth && rect.right > 0 &&
         rect.top < win.innerHeight && rect.bottom > 0;
 }
-function fullPixelRange(dom, paddingTop) {
-    let rect = dom.getBoundingClientRect();
+function fullPixelRange(dom, paddingTop, rect) {
     return { left: 0, right: rect.right - rect.left,
         top: paddingTop, bottom: rect.bottom - (rect.top + paddingTop) };
 }
@@ -6571,7 +6569,7 @@ class ViewState {
         }
         this.scrolledToBottom = isScrolledToBottom(this.scrollParent || view.win);
         // Pixel viewport
-        let pixelViewport = (this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop);
+        let pixelViewport = (this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop, domRect);
         let dTop = pixelViewport.top - this.pixelViewport.top, dBottom = pixelViewport.bottom - this.pixelViewport.bottom;
         this.pixelViewport = pixelViewport;
         let inView = this.pixelViewport.bottom > this.pixelViewport.top && this.pixelViewport.right > this.pixelViewport.left;

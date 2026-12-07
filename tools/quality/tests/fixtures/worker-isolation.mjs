@@ -47,7 +47,8 @@ function replaceWorker(h) {
 }
 function treeMessage(h) {
   const field = h.view.state.field(h.async.extension[0]);
-  const wire = codec.encode(markdownLanguage.parser.parse(h.view.state.doc.toString()), markdownLanguage.parser.nodeSet);
+  const packet = codec.encodeTransfer(markdownLanguage.parser.parse(h.view.state.doc.toString()), markdownLanguage.parser.nodeSet);
+  const wire = structuredClone(packet, {transfer: [packet.records.buffer, packet.words.buffer]});
   return { type: 'tree', revision: field.revision, length: field.doc.length, wire };
 }
 function queued(fn, payload) {

@@ -39,6 +39,7 @@ import { cachedTableWidths, registerTableWidths, inspectTableWidths } from "./ta
 import { mathCompletion } from "./completion.js";
 import { horizontalFrame, localPoint, horizontalScrollbarHit } from './floating-layout.js';
 import { previewFrame, PREVIEW_MAX_DISPLACEMENT, controlObstacles, textObstacles } from './overlay-layout.js';
+import { trackImageMove } from './image-move.mjs';
 import { createRegionIndex, regionAt, regionsBetween, selectionTouchesRegion, hiddenFenceLines } from './region-index.js';
 import { createRegionSession, activateRegion, retireRegion, expandRegionPayload } from './region-session.js';
 import { containerContext, createContainerContextReader, bindContainer } from './container-presentation.js';
@@ -72,7 +73,7 @@ import { fileUrlOfPath, resolveImageSource, hasImageCandidate } from './image-pa
 import { beginNativeImageTransfer, sourceImageTicket } from './image-transfer.js';
 import { imageInsertions, cancelImageInsertions } from './image-insertion.js';
 import { mappedMathSource, mathSourcePosition } from './math-source-map.js';
-import { mappedCellSource, mappedEditableCell, cellSourceOffset, cellTextOffset, editedCellSourceOffset, cellTextChange, cellCaretEdge } from './cell-source-map.js';
+import { displayCellText, mappedCellSource, mappedEditableCell, cellSourceOffset, cellTextOffset, editedCellSourceOffset, cellTextChange, cellCaretEdge } from './cell-source-map.js';
 import { cellMathTarget, placeCellMathPreview, cellPreviewLocal, cellPreviewInteractive, cellPreviewRenderKey, cellPreviewIsCurrent, cellPreviewOnscreen } from './cell-math-preview.js';
 import { CELL_ATOM_CLASS, CELL_OPEN_ALL, cellMathParts, atomizedParts, openMathIndex, texOffsetToCell, cellSurfacePlan, surfaceMatches, planSlice } from './cell-math-projection.js';
 import { installSplit } from "./splitview.js";
@@ -124,18 +125,25 @@ function renderMathDOM(span, tex, display) {
   const key = (display ? 'B' : 'I') + tex, cached = mathTemplates.get(key);
   if (cached) {
     mathTemplates.delete(key); mathTemplates.set(key, cached);
+    if (!cached.template) {
+      // Preserve the existing HTML and parsing context. Repeated uses share
+      // a detached, immutable template; mounted nodes are never retained.
+      const template = document.createElement('template');
+      template.innerHTML = cached.html;
+      cached.template = template; cached.html = null;
+    }
     span.appendChild(cached.template.content.cloneNode(true));
     return;
   }
   const html = renderMathHTML(tex, display);
   if (html === null) { span.textContent = tex; return; }
   const template = document.createElement('template'); template.innerHTML = html;
-  /* 【只在这里做一次】模板是后续所有克隆的母本 ⇒ 静态层与活动层自动共享同一组断点，
-     不需要每次渲染重扫，也不需要第二套实现。 */
-  span.appendChild(template.content.cloneNode(true));
+  // A first mount can adopt the parsed children directly. Keep an immutable
+  // string until a second mount needs a reusable DOM template.
+  span.appendChild(template.content);
   const bytes = key.length + html.length;
   if (bytes > 1_000_000) return;
-  mathTemplates.set(key, { template, bytes }); mathTemplateBytes += bytes;
+  mathTemplates.set(key, { template: null, html, bytes }); mathTemplateBytes += bytes;
   while (mathTemplateBytes > 1_000_000 || mathTemplates.size > 128) {
     const oldest = mathTemplates.keys().next().value;
     mathTemplateBytes -= mathTemplates.get(oldest).bytes; mathTemplates.delete(oldest);
@@ -2596,6 +2604,7 @@ function cellHTML(text) {
   const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const attr = s => esc(s).replace(/"/g, '&quot;');
   return renderInline(text, {
+    tableAtom: true,
     cellOffsets: true,
     link: href => {
       const url = webLink(href);
@@ -3202,7 +3211,7 @@ function mathFontsForTable(table) {
       remaining -= cell.length;
       if (remaining < 0) break;
       if (!cell.includes('$')) continue;
-      renderInline(mappedCellSource(cell).text, {math(tex) {
+      renderInline(displayCellText(cell), {tableAtom: true, math(tex) {
         need.add('16px KaTeX_Main');
         if (/[a-zA-Z]/.test(tex)) need.add('italic 16px KaTeX_Math');
         if (/\\(?:mathbb|leqslant|geqslant)\b/.test(tex)) need.add('16px KaTeX_AMS');
@@ -3235,6 +3244,30 @@ function prepareSavedTableFonts() {
   const [table] = regionsBetween(index, from, Math.min(view.state.doc.length, to + 4096), 'table');
   if (table) prepareTableMathFonts(view, table.data);
 }
+// Each table row is a separate native table. Share only the empty column
+// structure for a small table's identical consecutive initial width vectors.
+// All mounted columns, their later CSS changes and all cell contents are private.
+const initialColumnsByDocument = new WeakMap();
+function freshTableColumns(owner, widths) {
+  const bounded = widths.length >= 2 && widths.length <= 12;
+  const prior = bounded && initialColumnsByDocument.get(owner);
+  if (prior && widths.length === prior.widths.length &&
+      widths.every((width, index) => width === prior.widths[index]))
+    return prior.model.cloneNode(true);
+  const group = owner.createElement("colgroup");
+  for (const width of widths) {
+    const col = owner.createElement("col");
+    col.style.width = width + "%";
+    group.appendChild(col);
+  }
+  if (bounded) {
+    // Never keep a reference to mounted DOM. A narrower viewport or a different
+    // fitted vector replaces the one bounded snapshot for this document.
+    initialColumnsByDocument.set(owner, {widths: widths.slice(), model: group.cloneNode(true)});
+  }
+  return group;
+}
+
 class TableRowWidget extends WidgetType {
   estimateUnseenRow(lineHeight) {
     // Unknown block widgets normally reserve a single text line. A rendered row
@@ -3355,8 +3388,6 @@ class TableRowWidget extends WidgetType {
     }
     if (!reusableWrap) table.className = "mp-row";
     this.tableEl = table;                    // fitWidthsNow 需要真实可用宽度（挂载后才有）
-    const colgroup = reusableWrap ? table.firstElementChild : document.createElement("colgroup");
-    const cols = reusableWrap ? [...colgroup.children] : [];                         // col 元素留着，挂载后按实测宽度重写一次
     const geometry = cachedTableGeometry(inputView, this.geometry);
     const hasFit = geometry?.fittedWidth > 0;
     const fitMetadata = tableWidthMetadata(region?.data);
@@ -3371,8 +3402,9 @@ class TableRowWidget extends WidgetType {
     const padHintData = fitMetadata && !this.isHeader && this.activeCol < 0 ? region.data : null;
     const padHints = !reusableWrap && padHintData && !fitActive()
       ? tablePadEvidence(inputView, padHintData, initialWidths, hasFit ? geometry.fittedWidth : null, false) : null;
+    const colgroup = reusableWrap ? table.firstElementChild : freshTableColumns(table.ownerDocument, initialWidths);
+    const cols = [...colgroup.children];
     if (!reusableWrap) {
-      initialWidths.forEach((w) => { const col = document.createElement("col"); col.style.width = w + "%"; colgroup.appendChild(col); cols.push(col); });
       table.appendChild(colgroup);
     } else {
       // Use the same cached/frozen shared policy as a freshly mounted row.
@@ -3458,8 +3490,13 @@ class TableRowWidget extends WidgetType {
            因此是**格文本坐标**。激活覆盖层用的是 doc.sliceString(from,to)（含填充空白），
            两者的换算在激活侧一次完成（见 tablePointerPosition），
            这里不掺任何偏移，避免两处各算一次。 */
-        cell.innerHTML = cellHTML(mappedCellSource(this.cells[k] || "").text);
-        if (cell.querySelector(".mp-cm6-math")) cell.classList.add("mp-cell-has-math");
+        const text = displayCellText(this.cells[k] || "");
+        const html = cellHTML(text);
+        // Plain output can be mounted directly. Preserve the HTML parser's
+        // handling of entities, tags, null characters and CR line endings.
+        if (/[<&\u0000\r]/.test(html)) cell.innerHTML = html;
+        else cell.textContent = html;
+        if (text.includes('$') && cell.querySelector(".mp-cm6-math")) cell.classList.add("mp-cell-has-math");
         if (padHints?.[k] === 1 && cell.classList.contains("mp-cell-has-math"))
           cell.style.setProperty("--mp-cell-pad-x", "3px");
       }
@@ -8897,7 +8934,10 @@ const clickToSource = EditorView.domEventHandlers({  mousedown(event, view) {
         top: shown.getBoundingClientRect().height ? shown.getBoundingClientRect().top : image.getBoundingClientRect().top,
         moved: false, serial: viewportIntent.serial(view), revision: r.revision, contextVersion: r.contextVersion };
       view.__mpRegionGesture = { phase: 'down', id: r.id, epoch: index.epoch, serial: viewportIntent.serial(view) };
-      return false;
+      return trackImageMove(view, event, r,
+        () => view.state.field(regionIndexField).byId.get(r.id),
+        () => syntaxTree(view.state).topNode,
+        changes => view.dispatch({ changes, userEvent: 'move.drop', annotations: isolateHistory.of('full') }));
     }
     /* 点击显式 Markdown 围栏的预览 = 进源码。和图表块同一套 click-vs-drag：
        mousedown 只记录，mouseup 时位移 ≤4px 才落位。图内链接不参与点击：

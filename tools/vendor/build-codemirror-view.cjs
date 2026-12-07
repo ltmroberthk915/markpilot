@@ -106,6 +106,14 @@ function generate(){
  text=text.replace(heightBranch,'        if (!force && !this.outdated && (!measured || !measured.more || measured.from > offset + this.length)) return this;\n'+heightBranch);
  text=require('./codemirror-covered-wheel.cjs').patchCoveredWheel(text);
  text=require('./codemirror-height-windows.cjs').patchHeightComparison(text);
+ // The content box was read earlier in the same synchronous measure pass.
+ // Keep each ancestor clip and every new measure pass independent.
+ assert.equal(text.split("function visiblePixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();").length,2);
+ text=text.replace("function visiblePixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();","function visiblePixelRange(dom, paddingTop, rect) {");
+ assert.equal(text.split("function fullPixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();").length,2);
+ text=text.replace("function fullPixelRange(dom, paddingTop) {\n    let rect = dom.getBoundingClientRect();","function fullPixelRange(dom, paddingTop, rect) {");
+ assert.equal(text.split("(this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop);").length,2);
+ text=text.replace("(this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop);","(this.printing ? fullPixelRange : visiblePixelRange)(dom, this.paddingTop, domRect);");
  return{pkg,text,license:fs.readFileSync(path.join(upstream,'LICENSE'))};
 }
 function main(){
