@@ -81,7 +81,8 @@ test('adding a caret keeps earlier partial formula ranges exact in both directio
  const text='START $x+y$ NOTE\n\nSECOND $a+b$ END';
  const spans=[['$x+y$','x+y'],['$a+b$','a+b']].map(([raw,tex])=>({from:text.indexOf(raw),to:text.indexOf(raw)+raw.length,tex}));
  const field=StateField.define({create:()=>({spans}),update:x=>x});
- const filter=new Function('EditorState','EditorSelection','Transaction','mathSpansField','exactFloatingClicks',slice(main,'function mathSnapRange(','/** 引用标记的零宽占位')+';return mathPointerSelectionSnap;')(EditorState,EditorSelection,Transaction,field,new WeakSet());
+ const renderedTableSelection=StateField.define({create:()=>false,update:v=>v});
+ const filter=new Function('EditorState','EditorSelection','Transaction','mathSpansField','renderedTableSelection',slice(main,'function mathSnapRange(','/** 引用标记的零宽占位')+';return mathPointerSelectionSnap;')(EditorState,EditorSelection,Transaction,field,renderedTableSelection);
  const inside=text.indexOf('x+y')+1,outside=text.indexOf('NOTE')+2,second=text.indexOf('a+b')+3;
  for(const [anchor,head] of [[outside,inside],[inside,outside]]){
    const exact=EditorSelection.range(anchor,head),state=EditorState.create({doc:text,selection:EditorSelection.create([exact]),extensions:[EditorState.allowMultipleSelections.of(true),field,filter]});

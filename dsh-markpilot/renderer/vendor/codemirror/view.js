@@ -10108,9 +10108,11 @@ function getDrawSelectionConfig(state) {
 function configChanged(update) {
     return update.startState.facet(selectionConfig) != update.state.facet(selectionConfig);
 }
+const widgetDrawsSelection = EditorView.widgetDrawsSelection = Facet.define({combine: values => values.includes(true)});
 const cursorLayer = /*@__PURE__*/layer({
     above: true,
     markers(view) {
+        if (view.state.facet(widgetDrawsSelection)) return [];
         let { state } = view, conf = state.facet(selectionConfig);
         let cursors = [];
         for (let r of state.selection.ranges) {
@@ -10125,6 +10127,8 @@ const cursorLayer = /*@__PURE__*/layer({
         return cursors;
     },
     update(update, dom) {
+        const own = update.state.facet(widgetDrawsSelection);
+        if (own || update.startState.facet(widgetDrawsSelection)) return own !== update.startState.facet(widgetDrawsSelection);
         if (update.transactions.some(tr => tr.selection))
             dom.style.animationName = dom.style.animationName == "cm-blink" ? "cm-blink2" : "cm-blink";
         let confChange = configChanged(update);
@@ -10143,6 +10147,7 @@ function setBlinkRate(state, dom) {
 const selectionLayer = /*@__PURE__*/layer({
     above: false,
     markers(view) {
+        if (view.state.facet(widgetDrawsSelection)) return [];
         let markers = [], { main, ranges } = view.state.selection;
         for (let r of ranges)
             if (!r.empty && (drawMainRange || r != main)) {
@@ -10158,6 +10163,8 @@ const selectionLayer = /*@__PURE__*/layer({
         return markers;
     },
     update(update, dom) {
+        const own = update.state.facet(widgetDrawsSelection);
+        if (own || update.startState.facet(widgetDrawsSelection)) return own !== update.startState.facet(widgetDrawsSelection);
         return update.docChanged || update.selectionSet || update.viewportChanged || configChanged(update);
     },
     class: "cm-selectionLayer"

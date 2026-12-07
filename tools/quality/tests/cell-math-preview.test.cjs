@@ -189,6 +189,39 @@ test('视口坐标换算：只除以一次缩放，滚动位置天然正确（�
 
 /* ── 渲染节点身份（修了「每帧重建」） ─────────────────────── */
 
+test('滚动复用活动公式的行框，列宽或内容变化时重新测量', () => {
+  const main = require('node:fs').readFileSync(path.resolve(repo, 'dsh-markpilot/src-cm6/main.js'), 'utf8');
+  const begin = main.indexOf('function cellMathAnchor(');
+  const code = main.slice(begin, main.indexOf('\n}', begin) + 2);
+  let reads = 0;
+  const range = {setStart(){}, setEnd(){}, getClientRects() {
+    reads++;
+    return [{left:45, right:92, top:60, bottom:78, width:47, height:18}];
+  }};
+  const anchor = Function('document', 'cellPlainBoundary', 'cellMathState', 'mathGeometryVersion',
+    'cellAtomContentSig', code + ';return cellMathAnchor')({createRange:()=>range}, ()=>[], {}, 1, 1);
+  const edit = {style:{padding:'4px'}}, part = {from:1,to:5};
+  const rect = {left:20,top:50,width:200,height:90};
+  for (let i=0; i<32; i++) {
+    const box = anchor(edit,part,{...rect,top:50-i},1);
+    assert.equal(box.top,60-i);
+    assert.equal(box.bottom,78-i);
+  }
+  assert.equal(reads,1);
+  anchor(edit,part,{...rect,width:120},1);
+  anchor(edit,{from:5,to:9},{...rect,width:120},1);
+  assert.equal(reads,3);
+});
+
+test('重复公式共享定界位置时，卡片跟随编辑面已打开的那一条', async () => {
+  const {cellMathTarget} = await logic;
+  const text = '$x$$x$';
+  const second = {kind:'math', tex:'x', from:3, to:6, width:1, lead:0};
+  assert.equal(cellMathTarget(text, 3, second), second);
+  assert.equal(cellMathTarget(text, 2, second), null);
+  assert.equal(cellMathTarget(text, 4, null), null);
+});
+
 test('同一公式的渲染节点身份保持不变：滚动/移动光标/改尺寸都不重建 KaTeX', async () => {
   const { cellPreviewRenderKey, cellPreviewIsCurrent } = await logic;
   const card = {}; // 已挂渲染的卡片元素（真实 DOM 里就是同一个 div）
@@ -250,12 +283,12 @@ test('滚动/尺寸变化只在有卡片时跟随重定位（无卡片零成本�
     'the preview must be cleared while the cell is still owned');
 });
 
-test('溢出才可交互：普通公式保持穿透（不劫持编辑），长公式放行滚动条', async () => {
+test('预览字形可定位源码；短卡片留白穿透，溢出卡片保留原生滚动条', async () => {
   const { cellPreviewInteractive, placeCellMathPreview } = await logic;
   assert.equal(cellPreviewInteractive(placeCellMathPreview(place({ width: 5000, height: 5000 }))), true,
     'long formula needs its scrollbar to be draggable');
   assert.equal(cellPreviewInteractive(placeCellMathPreview(place({ width: 100, height: 20 }))), false,
-    'a fitting formula must not intercept clicks');
+    'a fitting card does not need scrollbar input');
   assert.equal(cellPreviewInteractive(null), false);
   // 渲染后实测也参与判定：文本比卡宽（scrollWidth 溢出）同样算"要交互"。
   const overflowing = { scrollWidth: 400, clientWidth: 200, scrollHeight: 20, clientHeight: 20 };
@@ -266,16 +299,18 @@ test('溢出才可交互：普通公式保持穿透（不劫持编辑），长�
 
   const fs = require('node:fs');
   const main = fs.readFileSync(path.resolve(repo, 'dsh-markpilot/src-cm6/main.js'), 'utf8');
-  // 交互性按落位+实测决定：只有溢出才 is-interactive，其他一律 pointer-events:none。
+  // Only the KaTeX subtree captures hits on a fitting card.
   assert.match(main, /cellPreviewInteractive\(placement, card\)/);
   assert.match(main, /\.mp-cell-math-preview\.is-interactive \{ pointer-events: auto; \}/);
   assert.match(main, /\.mp-cell-math-preview \{[\s\S]{0,400}pointer-events: none;/);
+  assert.match(main, /\.mp-cell-math-preview \.katex \{[^}]*pointer-events: auto;/);
   // 隐形时收回交互权，避免不可见卡片继续吃点击。
   assert.match(main, /function hideCellMathPreview\(\)[\s\S]{0,400}classList\.remove\('is-interactive'\)/);
   // 按下只放行滚动条区域，其他一律 preventDefault 并把焦点留给源码 ⇒ 不劫持编辑。
   assert.match(main, /function cellOverlayMathPointer\(event\)/);
-  assert.match(main, /if \(onVertical \|\| onHorizontal\) \{/);
-  assert.match(main, /event\.preventDefault\(\);[\s\S]{0,260}edit\.focus\(\{ preventScroll: true \}\)/);
+  assert.match(main, /if \(onVertical \|\| onHorizontal\) return;/);
+  assert.match(main, /mathGlyphOffset\(card, event, part\.tex\)/);
+  assert.match(main, /texOffsetToCell\(part, offset\)/);
 });
 
 test('卡片表面沿用正文公式浮框的同一套变量（调透明度/模糊时表格跟着变）', async () => {
@@ -310,7 +345,7 @@ test('普通格快路径：不含 $ 就不做 DOM 选区计算（每键路径零
      所以"只读一次"的口径改由读取器承担；这里断言**真实**的读取次数，而不是数字面量）。 */
   assert.equal((fn.match(/cellEditPlainText\(/g) || []).length, 1, 'read the cell text once and reuse it');
   assert.match(fn, /const text = cellEditPlainText\(edit\);/);
-  assert.match(fn, /cellMathTarget\(text, dom\.head\)/, 'the same text is reused for the target decision');
+  assert.match(fn, /cellMathTarget\(text, dom\.head, cellPartsOf\(text\)\[open\]/, 'reuse the open part from the projection cache');
 
   /* 真实行为：把**产品自己的**读取器解出来，用一个会计数的假编辑面量每键成本。
      纯文本格必须"恰好一次 textContent、零 querySelector、零 Range/零 offset"。 */

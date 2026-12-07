@@ -3646,17 +3646,54 @@ const tableReorderPlugin = ViewPlugin.define(v => {
   }
   const controller=attachTableGrips(v,{
     resolve,
+    overlayCell(target, hovered) {
+      if (!cellEdit || !cellOverlay || !cellOverlay.firstElementChild?.contains(target) ||
+          !ownsCellOverlay(v, cellOverlay)) return null;
+      const {rowFrom, col} = cellEdit;
+      if (hovered?.isConnected && Number(hovered.dataset.mpRow) === rowFrom &&
+          Number(hovered.dataset.mpCol) === col) return hovered;
+      return activeCellDOM();
+    },
     begin(start) {
       if (!writable() || !v.dom.isConnected || region()?.epoch == null) return null;
       return {doc:v.state.doc,epoch:region().epoch,table:start.table,selection:v.state.selection};
     },
     valid,commit,
   });
-  return {destroy:()=>controller.destroy()};
+  return controller;
 });
 
 const tablePointerMappings = new WeakMap();
-function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.elementFromPoint(event.clientX, event.clientY)) {
+// During one drag, a short, plain LTR label can resolve repeated pointer
+// positions from its actual shaped glyph boxes. Wrapped or formatted cells,
+// unloaded fonts and points outside the measured line use native hit testing.
+function plainCellDragOffset(cell, x, y, cache) {
+  const node = cell.firstChild;
+  if (!node || node.nodeType !== 3 || node.nextSibling || !node.length || node.length > 32 ||
+      !/^[A-Za-z0-9\u3400-\u9fff]+$/.test(node.data)) return null;
+  const box = cell.getBoundingClientRect(), doc = cell.ownerDocument;
+  let run = cache.get(cell);
+  if (!run || run.node !== node || run.width !== box.width || run.height !== box.height ||
+      run.generation !== mathGeometryVersion) {
+    if (doc.fonts.status !== 'loaded') return null;
+    run = {node,width:box.width,height:box.height,generation:mathGeometryVersion,mid:[]};
+    cache.set(cell,run);
+    const range = doc.createRange();
+    for (let i=0; i<node.length; i++) {
+      range.setStart(node,i); range.setEnd(node,i+1);
+      const r = range.getBoundingClientRect(), mid = (r.left+r.right)/2-box.left;
+      if (!r.width || (i && (Math.abs(r.top-box.top-run.top)>.1 || mid <= run.mid[i-1]))) {
+        run.mid.length=0; break;
+      }
+      run.top = r.top-box.top; run.bottom = r.bottom-box.top;
+      run.mid.push(mid);
+    }
+  }
+  if (!run.mid.length || y < box.top+run.top || y > box.top+run.bottom) return null;
+  const i = run.mid.findIndex(mid => x-box.left < mid);
+  return i < 0 ? node.length : i;
+}
+function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.elementFromPoint(event.clientX, event.clientY), detail = null) {
   const {clientX: x, clientY: y} = event;
   const cell = target?.closest('.mp-row [data-mp-from]');
   if (!cell || !owner.contentDOM.contains(cell)) return null;
@@ -3671,7 +3708,12 @@ function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.ele
   }
   const {mapped, lead} = entry;
   const formula = target.closest('.mp-cm6-math');
+  if (detail) detail.interior = !!formula;
   let offset = formula ? renderedCellPointerTarget(cell, x, y) : null;
+  if (!formula && detail?.plainCells) {
+    offset = plainCellDragOffset(cell,x,y,detail.plainCells);
+    if (offset != null) detail.interior = offset > 0 && offset < cell.firstChild.length;
+  }
   if (offset == null) {
     const hit = cell.ownerDocument.caretRangeFromPoint(x, y);
     const node = hit?.startContainer;
@@ -3682,6 +3724,7 @@ function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.ele
     } else if (node?.nodeType === 3 && cell.contains(node)) {
       const run = node.parentElement.closest('[data-mp-text-from]');
       offset = (run ? Number(run.dataset.mpTextFrom) : 0) + hit.startOffset;
+      if (detail) detail.interior = !!formula || (hit.startOffset > 0 && hit.startOffset < node.length);
     } else {
       const rect = cell.getBoundingClientRect();
       offset = x < rect.left + rect.width / 2 ? 0 : mapped.text.trim().length;
@@ -3711,16 +3754,51 @@ function continueTableSelection(owner, event, anchor, head) {
   const target = owner.dom.ownerDocument, opts = {capture:true, signal:controller.signal};
   const scroller = owner.scrollDOM;
   let x = event.clientX, y = event.clientY, frame = 0, lastSelection = owner.state.selection;
-  /* Ownership: only a document that still has focus, with no rival focused
-     control, and only while this handoff owns the freeze, may keep selecting. */
+  let pendingHead = null, settleFrame = 0, publishedAt = performance.now();
+  const tint = owner.plugin(cellDragTint);
+  const pointerDetail = {interior:false,plainCells:new WeakMap()};
+  function publish(pos = pendingHead) {
+    cancelAnimationFrame(settleFrame);
+    settleFrame = 0;
+    pendingHead = null;
+    tint?.preview(null);
+    if (pos == null || pos === owner.state.selection.main.head) return;
+    owner.dispatch({selection:select(pos), userEvent:'select.pointer'});
+    lastSelection = owner.state.selection;
+    publishedAt = performance.now();
+  }
+  // A rendered cell has no native source-selection ink. Paint its exact range
+  // every frame, without repeatedly collapsing the browser selection inside a
+  // block widget. Publish on rest, periodically in motion, and before commands.
+  function previewEndpoint(pos) {
+    if (performance.now() - publishedAt >= 120 || owner.state.selection.main.empty) {
+      publish(pos);
+      return;
+    }
+    if (pendingHead == null && pos === owner.state.selection.main.head) return;
+    if (pendingHead !== pos) {
+      pendingHead = pos;
+      tint?.preview({from:Math.min(anchor,pos), to:Math.max(anchor,pos)});
+    }
+    // Moving across whitespace can keep the same logical endpoint for several
+    // frames. Wait for the pointer itself to rest before synchronizing it.
+    cancelAnimationFrame(settleFrame);
+    settleFrame = requestAnimationFrame(() => {
+      settleFrame = requestAnimationFrame(() => { if (isCurrent()) publish(); else finish(); });
+    });
+  }
+  // Hiding the overlay may return focus to this editor during the handoff.
   function focusIsOurs() {
-    return target.hasFocus() && !owner.hasFocus &&
-      (!target.activeElement || target.activeElement === target.body || target.activeElement === priorFocus);
+    const focused = target.activeElement;
+    return target.hasFocus() && (focused === owner.contentDOM ||
+      (!owner.hasFocus && (!focused || focused === target.body || focused === priorFocus)));
   }
   function finish() {
     if (controller.signal.aborted) return;
     controller.abort();
     cancelAnimationFrame(frame);
+    cancelAnimationFrame(settleFrame);
+    tint?.preview(null);
     if (owner.state.field(tablePointerFreezeField, false)?.token === token)
       owner.dispatch({effects:setTablePointerFreeze.of(null)});
   }
@@ -3729,16 +3807,21 @@ function continueTableSelection(owner, event, anchor, head) {
       (deferFocus ? focusIsOurs() : owner.hasFocus) &&
       owner.state.selection.eq(lastSelection) && owner.state.field(tablePointerFreezeField, false)?.token === token;
   }
-  function updateEndpoint() {
+  function updateEndpoint(initialHead = null, immediate = false, eventTarget = null) {
     if (!isCurrent()) { finish(); return; }
     const rect = scroller.getBoundingClientRect();
     if (!rect.height) { finish(); return; }
     const top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, target.documentElement.clientHeight);
     const point = {clientX: x, clientY: Math.min(bottom - 1, Math.max(top + 1, y))};
-    const next = pointerSourcePosition(owner, point);
-    if (next != null && next !== owner.state.selection.main.head) {
-      owner.dispatch({selection:select(next), userEvent:'select.pointer'});
-      lastSelection = owner.state.selection;
+    if (initialHead == null) {
+      const hit = point.clientY === y && eventTarget?.closest?.('.mp-row [data-mp-from]')
+        ? eventTarget : target.elementFromPoint(x, point.clientY);
+      const cellHead = tablePointerPosition(owner, point, hit, pointerDetail);
+      // A text-run boundary and adjacent padding share one source endpoint.
+      // Their transient updates can share a paint without measuring glyph boxes.
+      if (cellHead != null && !immediate && !pointerDetail.interior) previewEndpoint(cellHead);
+      else publish(cellHead ?? renderedMathPointerPosition(owner, point, hit) ??
+        owner.posAtCoords({x, y:point.clientY}, false));
     }
     const band = Math.min(24, (bottom - top) / 5);
     const edge = y < top + band ? y - top - band : Math.max(0, y - bottom + band);
@@ -3752,22 +3835,23 @@ function continueTableSelection(owner, event, anchor, head) {
   }
   function move(e) {
     if (!(e.buttons & 1)) { finish(); return; }
+    if (x === e.clientX && y === e.clientY) return;
     x = e.clientX; y = e.clientY;
-    updateEndpoint();
+    updateEndpoint(null, false, e.target);
     e.preventDefault();
   }
   scroller.addEventListener('scroll', () => { if (!frame && !controller.signal.aborted) updateEndpoint(); }, opts);
-  updateEndpoint();
+  updateEndpoint(head);
 
   /* Only a trusted, unmodified left release may hand the caret over, and only
      after the freeze is gone and the final endpoint is rendered. Every other
      ending releases the freeze and leaves focus where the user put it. */
   function release(e) {
-    if (!deferFocus) { finish(); return; }
     if (!e.isTrusted || e.button !== 0 || e.ctrlKey || e.altKey || e.metaKey || !isCurrent()) { finish(); return; }
     x = e.clientX; y = e.clientY;
-    updateEndpoint();
+    updateEndpoint(null, true);
     if (controller.signal.aborted) return;
+    if (!deferFocus) { finish(); return; }
     e.preventDefault();
     const reveal = owner.dom.isConnected && focusIsOurs() &&
       owner.state.selection.eq(lastSelection) && owner.state.field(tablePointerFreezeField, false)?.token === token;
@@ -3776,7 +3860,10 @@ function continueTableSelection(owner, event, anchor, head) {
   }
   target.addEventListener('mousemove', move, opts);
   target.defaultView.addEventListener('mouseup', release, opts);
-  for (const name of ['pointercancel','mousedown','keydown','compositionstart'])
+  const beforeCommand = () => { if (isCurrent()) publish(); };
+  for (const name of ['copy','cut','contextmenu']) target.addEventListener(name, beforeCommand, opts);
+  target.addEventListener('keydown', () => { beforeCommand(); finish(); }, opts);
+  for (const name of ['pointercancel','mousedown','compositionstart'])
     target.addEventListener(name, finish, opts);
   target.defaultView.addEventListener('blur', finish, {signal:controller.signal});
   event.preventDefault();
@@ -4231,6 +4318,8 @@ function refreshCellProjection(edit, { pointer = false, force = false } = {}) {
   if (!force && sameCellSurface(owner, edit, open, atoms)) { owner.hasAtoms = atoms.length > 0; return false; }
   seedCellEditSurface(edit, text, open);
   setCellDOMSelection(edit, dom.anchor, dom.head);
+  // The row's source sizer just changed height. Align the overlay before paint.
+  positionCellOverlay();
   return true;
 }
 /* ── 点击已排版公式：字形 → 精确源码位 ───────────────────────── */
@@ -4921,6 +5010,15 @@ function ensureCellOverlay() {
     });
   });
   div.addEventListener("keydown", (e) => {
+    if (e.key === 'ArrowRight' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey &&
+        !e.isComposing && !cellComposing && e.keyCode !== 229 && isCellAtomNode(div.lastChild)) {
+      const sel = getSelection();
+      if (sel?.isCollapsed && sel.focusNode === div && sel.focusOffset === div.childNodes.length &&
+          getComputedStyle(div).direction === 'ltr') {
+        e.preventDefault();
+        return;
+      }
+    }
     if (/^(?:Arrow|Home$|End$|Page)/.test(e.key)) scheduleCellOverlay(true);
     /* 【IME 组字期间一律不拦截】—— 实测（真机 + 无头）：组字中途按 Tab 会**丢拼音**并把
        上屏文字串到下一格；Enter 那一下也会被下面的 preventDefault 吞掉。
@@ -5137,20 +5235,12 @@ function cellMathCaret() {
   if (!cellEdit || !edit || !edit.isConnected) return null;
   const text = cellEditPlainText(edit);
   if (!text.includes('$')) return null; // 普通格：无公式 ⇒ 零 Range/零 offset/零目标判定
+  const open = cellEdit.surface?.open ?? -1;
+  if (open < 0) return null;
   const dom = cellDOMSelection(edit);
   // 有选区时不判定：与正文"只展开 head 所在那一个"同源，这里不叠卡片（也避免选区内反复重排）。
   if (!dom || dom.head !== dom.anchor) return null;
-  const target = cellMathTarget(text, dom.head);
-  if (!target) return null;
-  /* 打开的那一条公式本身就是源码 + 浮卡（既有"格内预览"）；而**已排版**的公式不再叠一张
-     同内容浮卡（会与 atom 的渲染重复、还挡住相邻格）。 */
-  const open = cellEdit.surface?.open ?? -1;
-  if (open >= 0) {
-    const surface = cellEdit.surface?.parts?.[open];
-    if (surface && surface.kind === 'math' && target.from === surface.from && target.to === surface.to) return target;
-    if (surface && surface.from === target.from) return target;
-  }
-  return null;
+  return cellMathTarget(text, dom.head, cellPartsOf(text)[open] ?? null);
 }
 function ensureCellMathPreview() {
   if (!cellOverlay) return null;
@@ -5165,29 +5255,31 @@ function ensureCellMathPreview() {
   }
   return card;
 }
-/** 溢出卡片上的按下：只放行卡片**自己的滚动条**那一条，其余一律 preventDefault
- *  ⇒ 源码的焦点/光标/选区原地不动（不劫持编辑），而长公式仍能靠拖它自己的滚动条看全。
- *  非溢出卡片 pointer-events:none，根本进不来这里（普通公式不劫持编辑）。 */
+/** A preview glyph addresses the currently open source span. Its scrollbars keep native input. */
 function cellOverlayMathPointer(event) {
   const card = event.currentTarget;
-  if (!card?.classList.contains('is-interactive') || event.button !== 0) return;
-  const rect = card.getBoundingClientRect();
-  const zoom = mpZoomOf(card) || 1;
-  // 滚动条占位＝视觉尺寸 − 内容盒（clientWidth/Height 是未缩放的 CSS 像素）。
-  const gutterY = Math.max(0, rect.height - card.clientHeight * zoom);
-  const gutterX = Math.max(0, rect.width - card.clientWidth * zoom);
-  const onVertical = gutterX > 0 && event.clientX >= rect.right - gutterX - 1;
-  const onHorizontal = gutterY > 0 && event.clientY >= rect.bottom - gutterY - 1;
-  if (onVertical || onHorizontal) {
-    // 拖动滚动条：保住源码焦点与选区（滚动条天然不抢焦点，这里只兜一手）。
-    const edit = cellOverlay?.querySelector('.mp-cell-overlay-text');
-    if (edit && document.activeElement !== edit) edit.focus({ preventScroll: true });
-    return;
+  if (event.button !== 0 || !cellMathState.visible) return;
+  if (event.target === card && card.classList.contains('is-interactive')) {
+    const rect = card.getBoundingClientRect(), zoom = mpZoomOf(card) || 1;
+    const onVertical = card.scrollHeight > card.clientHeight &&
+      event.clientX >= rect.left + (card.clientLeft + card.clientWidth) * zoom;
+    const onHorizontal = card.scrollWidth > card.clientWidth &&
+      event.clientY >= rect.top + (card.clientTop + card.clientHeight) * zoom;
+    if (onVertical || onHorizontal) return;
   }
-  // 点在公式字形上：源码才是编辑面 ⇒ 不动焦点、不移光标。
   event.preventDefault();
-  const edit = cellOverlay?.querySelector('.mp-cell-overlay-text');
-  if (edit && document.activeElement !== edit) edit.focus({ preventScroll: true });
+  const edit = cellOverlay?.firstElementChild;
+  if (!cellEdit || cellEdit !== cellMathState.owner || cellComposing || view?.composing ||
+      !edit || card !== cellMathState.dom || !event.target.closest?.('.katex')) return;
+  const part = cellMathCaret();
+  if (part?.kind !== 'math' || part.from !== cellMathState.from || part.to !== cellMathState.to ||
+      cellPreviewRenderKey(part) !== cellMathState.key) return;
+  const offset = mathGlyphOffset(card, event, part.tex);
+  if (offset == null) return;
+  const pos = texOffsetToCell(part, offset);
+  if (document.activeElement !== edit) edit.focus({ preventScroll: true });
+  setCellDOMSelection(edit, pos, pos);
+  syncCellSelection(edit);
 }
 function hideCellMathPreview() {
   const card = cellMathState.dom || cellOverlay?.querySelector('.mp-cell-math-preview');
@@ -5196,6 +5288,7 @@ function hideCellMathPreview() {
     if (card.classList.contains('is-interactive')) card.classList.remove('is-interactive');
     if (card.style.visibility !== 'hidden') card.style.visibility = 'hidden';
   }
+  if (cellMathState.visible) view?.plugin(tableReorderPlugin)?.updatePreview(null);
   cellMathState.visible = false;
 }
 /** 目标消失（光标落到纯文本/选区/离开格）：隐藏并**丢弃**渲染节点。
@@ -5233,16 +5326,36 @@ function paintCellMathPreview(card, target) {
  *  返回值是**视觉像素**（getBoundingClientRect 口径，已含卡片自身的 zoom），与落位同单位。 */
 function cellMathNaturalSize(card, zoom) {
   const cached = cellMathState.natural;
-  if (cached && cached.zoom === zoom) return cached;
+  if (cached && cached.zoom === zoom && cached.font === mathGeometryVersion) return cached;
   const width = card.style.width, maxHeight = card.style.maxHeight;
   card.style.width = 'max-content';
   card.style.maxHeight = 'none';
   const rect = card.getBoundingClientRect();
   card.style.width = width;
   card.style.maxHeight = maxHeight;
-  const natural = { zoom, width: Math.max(1, rect.width), height: Math.max(1, rect.height) };
+  const natural = { zoom, font: mathGeometryVersion, width: Math.max(1, rect.width), height: Math.max(1, rect.height) };
   cellMathState.natural = natural;
   return natural;
+}
+// Keep source-line geometry relative to the cell, so scrolling and moving
+// the caret inside the same formula translate it without walking DOM ranges.
+function cellMathAnchor(edit, part, rect, zoom) {
+  let local = cellMathState.anchor;
+  if (!local || local.part !== part || local.edit !== edit || local.width !== rect.width ||
+      local.height !== rect.height || local.zoom !== zoom || local.padding !== edit.style.padding ||
+      local.font !== mathGeometryVersion || local.content !== cellAtomContentSig) {
+    const range = document.createRange();
+    range.setStart(...cellPlainBoundary(edit, part.from, false));
+    range.setEnd(...cellPlainBoundary(edit, part.to, true));
+    let first, last;
+    for (const line of range.getClientRects()) if (line.width && line.height) { first ??= line; last = line; }
+    if (!first) return rect;
+    local = cellMathState.anchor = {part, edit, width:rect.width, height:rect.height, zoom,
+      padding:edit.style.padding, font:mathGeometryVersion, content:cellAtomContentSig,
+      left:first.left-rect.left, right:first.right-rect.left, top:first.top-rect.top, bottom:last.bottom-rect.top};
+  }
+  return {left:rect.left+local.left, right:rect.left+local.right,
+    top:rect.top+local.top, bottom:rect.top+local.bottom};
 }
 /** 量一次并落位。所有矩形先读齐，再写样式。
  *  公式没变时：零 KaTeX 工作、零重排（自然尺寸取自 cellMathState.natural 缓存，不再写 max-content）。
@@ -5270,11 +5383,16 @@ function previewCellMath() {
   const card = ensureCellMathPreview();
   if (!card) { clearCellMathPreview(); return; }
   paintCellMathPreview(card, target);
+  cellMathState.owner = cellEdit;
+  cellMathState.from = target.from;
+  cellMathState.to = target.to;
+  const anchor = cellMathAnchor(edit, target, rect, zoom);
+  if (!cellPreviewOnscreen(anchor, bounds)) { hideCellMathPreview(); return; }
   const natural = cellMathNaturalSize(card, zoom);
   // 卡片挂在覆盖层盒子里（.cm-scroller 内 ⇒ 同样在 CSS zoom 上下文里），
   // 所以它和格子矩形的单位一致，都是**视觉像素**：直接喂给落位，不再换算。
   const placement = placeCellMathPreview({
-    cell: frame,
+    cell: anchor,
     bounds: { top: bounds.top + CELL_PREVIEW_MARGIN, bottom: bounds.bottom - CELL_PREVIEW_MARGIN },
     column,
     width: natural.width,
@@ -5305,12 +5423,12 @@ function positionCellMathPreview(card, placement, zoom) {
     overflowY: placement.scrollY ? 'auto' : 'hidden',
   };
   for (const [key, value] of Object.entries(styles)) if (card.style[key] !== value) card.style[key] = value;
-  /* 溢出才可交互（拖滚动条看全长公式）；不溢出保持穿透，普通公式不劫持编辑。
-     这一帧本来就要读布局（格/卡片矩形），所以顺带量一次滚动余量不需要额外强制重排。 */
+  // The card background only needs pointer input when its scrollbars are usable.
   const interactive = cellPreviewInteractive(placement, card);
   if (card.classList.contains('is-interactive') !== interactive) card.classList.toggle('is-interactive', interactive);
   if (card.style.visibility !== 'visible') card.style.visibility = 'visible';
   cellMathState.visible = true;
+  view.plugin(tableReorderPlugin)?.updatePreview(card);
 }
 function scheduleCellMathPreview() {
   if (cellMathFrame) return;
@@ -5862,9 +5980,28 @@ function sourceTableBlockRange(state, previous = null) {
   if (previous && previous.from === firstBlock.from && previous.to === lastBlock.to) return previous;
   return { from: firstBlock.from, to: lastBlock.to };
 }
+// Keep a pointer-created range in Markdown coordinates, including after release.
+// Source navigation and a later independent selection choose their own projection.
+const renderedTableSelection = StateField.define({
+  create: () => false,
+  update(held, tr) {
+    const sel = tr.newSelection;
+    if (tr.docChanged || sel.main.empty || sel.ranges.length !== 1 || tr.state.readOnly ||
+        tr.state.field(activeCellField, false) || tr.state.field(tableSelectionField, false) ||
+        tr.state.field(tableImeTailField, false)) return false;
+    const gesture = tr.state.field(tablePointerFreezeField, false);
+    if (gesture?.cellDrag) return true;
+    if (!tr.selection || tr.startState.selection.eq(sel)) return held;
+    if (gesture && !gesture.range && tr.isUserEvent('select.pointer'))
+      return held || !!sourceTableBlockRange(tr.state);
+    return held && tr.isUserEvent('select') && sel.main.anchor === tr.startState.selection.main.anchor &&
+      !tr.isUserEvent('select.search');
+  },
+});
 const tableSourceRangeField = StateField.define({
   create(state) { return sourceTableBlockRange(state); },
   update(value, tr) {
+    if (tr.state.field(renderedTableSelection, false)) return null;
     /* A pure readonly->editable reconfigure keeps the null value: the old
      * selection must not infer a source range at exit. */
     if (!tr.docChanged && !tr.selection && tr.startState.readOnly && !tr.state.readOnly) return value;
@@ -5872,6 +6009,7 @@ const tableSourceRangeField = StateField.define({
         tr.startState.field(activeCellField) === tr.state.field(activeCellField) &&
         tr.startState.field(tableSelectionField) === tr.state.field(tableSelectionField) &&
         tr.startState.field(tableImeTailField) === tr.state.field(tableImeTailField) &&
+        tr.startState.field(renderedTableSelection, false) === tr.state.field(renderedTableSelection, false) &&
         tr.startState.field(tableDataField) === tr.state.field(tableDataField)) return value;
     return sourceTableBlockRange(tr.state, value);
   },
@@ -5962,39 +6100,53 @@ const tablePointerFreezeLifecycle = ViewPlugin.fromClass(class {
     window.removeEventListener("blur", this.release);
   }
 });
-// A cross-cell drag keeps its table rendered. Changing the covered rows only
-// repaints mounted elements until release, without rebuilding offscreen widgets.
+// Only changes to an actual source projection or a generic pointer freeze
+// invalidate table widgets. A rendered cell drag can finish without rebuilding them.
 const tableWidgetSource = StateField.define({
-  create: state => state.field(tableSourceRangeField),
-  update: (_, tr) => tr.state.field(tablePointerFreezeField)?.cellDrag ? null : tr.state.field(tableSourceRangeField),
+  create: state => ({source:state.field(tableSourceRangeField), freeze:null}),
+  update(previous, tr) {
+    const gesture = tr.state.field(tablePointerFreezeField);
+    const freeze = gesture?.cellDrag ? null : gesture;
+    const source = gesture?.cellDrag ? null : tr.state.field(tableSourceRangeField);
+    return previous.source === source && previous.freeze === freeze ? previous : {source, freeze};
+  },
 });
 const cellDragTint = ViewPlugin.fromClass(class {
-  constructor(owner) { this.owner = owner; this.frame = 0; this.painted = new Set(); }
+  constructor(owner) { this.owner = owner; this.frame = 0; this.painted = new Set(); this.cells = null; this.pending = null; }
+  preview(range) {
+    if (range === this.pending) return;
+    this.pending = range;
+    if (!this.frame) this.frame = requestAnimationFrame(() => this.paint());
+  }
   update(update) {
-    const drag = update.state.field(tablePointerFreezeField)?.cellDrag;
-    if (!drag && !this.painted.size && !this.frame) return;
-    if (drag && !update.viewportChanged && !update.geometryChanged &&
-        update.startState.field(tablePointerFreezeField) === update.state.field(tablePointerFreezeField) &&
-        update.startState.field(tableSourceRangeField) === update.state.field(tableSourceRangeField)) return;
+    const held = update.state.field(renderedTableSelection);
+    if (!held && !this.painted.size && !this.frame) return;
+    if (!held || update.viewportChanged || update.geometryChanged || update.docChanged ||
+        update.startState.field(activeCellField) !== update.state.field(activeCellField)) this.cells = null;
+    if (held && this.cells && update.startState.selection.eq(update.state.selection)) return;
     if (!this.frame) this.frame = requestAnimationFrame(() => this.paint());
   }
   paint() {
     this.frame = 0;
     const next = new Set(), state = this.owner.state;
-    if (state.field(tablePointerFreezeField)?.cellDrag) {
-      const sel = state.selection.main;
-      for (const row of this.owner.contentDOM.querySelectorAll('table.mp-row tr')) {
-        const first = row.cells[0], last = row.querySelector('[data-mp-to]:last-of-type') || first;
-        if (first && last && sel.from < Number(last.dataset.mpTo) && sel.to > Number(first.dataset.mpRow)) next.add(row);
+    if (state.field(renderedTableSelection)) {
+      const sel = this.pending || state.selection.main;
+      this.cells ??= Array.from(this.owner.contentDOM.querySelectorAll('table.mp-row [data-mp-from]'),
+        el => ({el, from:Number(el.dataset.mpFrom), to:Number(el.dataset.mpTo)}));
+      let lo = 0, hi = this.cells.length;
+      while (lo < hi) {
+        const mid = (lo+hi) >>> 1;
+        if (this.cells[mid].to <= sel.from) lo = mid+1; else hi = mid;
       }
+      for (let i=lo; i<this.cells.length && this.cells[i].from < sel.to; i++) next.add(this.cells[i].el);
     }
-    for (const row of this.painted) if (!next.has(row)) row.classList.remove('mp-cell-drag-selected');
-    for (const row of next) if (!this.painted.has(row)) row.classList.add('mp-cell-drag-selected');
+    for (const cell of this.painted) if (!next.has(cell)) cell.classList.remove('mp-cell-drag-selected');
+    for (const cell of next) if (!this.painted.has(cell)) cell.classList.add('mp-cell-drag-selected');
     this.painted = next;
   }
   destroy() { cancelAnimationFrame(this.frame); }
 });
-const tableDecorations = EditorView.decorations.compute([tableDataField, activeCellField, tableSelectionField, tableWidgetSource, tablePointerFreezeField, tableImeTailField], (state) => {
+const tableDecorations = EditorView.decorations.compute([tableDataField, activeCellField, tableSelectionField, tableWidgetSource, tableImeTailField], (state) => {
   const out = [];
   const source = tableEffectiveSource(state);
   const tail = state.field(tableImeTailField);
@@ -7469,6 +7621,8 @@ const mathPointerSelectionSnap = EditorState.transactionFilter.of((tr) => {
   if (!ev.startsWith('select') || tr.isUserEvent('select.pointer') || tr.isUserEvent('select.cell')) return tr;
   const sel = tr.selection;
   if (!sel || !sel.ranges.length) return tr;
+  if (sel.ranges.length === 1 && !sel.main.empty && tr.startState.field(renderedTableSelection, false) &&
+      sel.main.anchor === tr.startState.selection.main.anchor) return tr;
   const spans = tr.state.field(mathSpansField, false)?.spans;
   if (!spans || !spans.length) return tr;
   let changed = false, oldIndex = 0;
@@ -9765,8 +9919,7 @@ table.mp-row th { background: var(--mp-capsule); font-weight: 500; }
 /* 活动格公式预览卡片：贴本格的一张浮卡，绝对定位在覆盖层盒子里 ⇒ 不占排版流、表格零跳动。
    表面**与正文公式浮框同一套变量**（--mp-float-tint / --mp-float-alpha / --mp-float-blur）：
    设置里调"公式预渲染框"的透明度/模糊，表格卡片跟着一起变，不出现"唯独表格不随"。
-   默认 pointer-events:none ⇒ 卡片永不抢源码的焦点/选区/IME；只有真的溢出（要拖滚动条才能看全）
-   时 JS 加 .is-interactive 才可点，而且点击只落在卡片自身的滚动条区域（见 cellOverlayMathPointer）。
+   字形可点击回到源码；普通卡片的留白穿透，溢出时用自身滚动条。
    宽度/高度由 JS 按可用列宽写，这里只给排版、边框盒与溢出行为。
    ⚠️ 本注释在注入 CSS 的模板体内，不许出现反引号。 */
 .mp-cell-math-preview {
@@ -9791,9 +9944,9 @@ table.mp-row th { background: var(--mp-capsule); font-weight: 500; }
     backdrop-filter: blur(var(--mp-float-blur)) saturate(1.05);
   }
 }
-/* 只有溢出的卡片才可交互（拖它自己的滚动条读数）；普通公式保持穿透，绝不劫持编辑。 */
+/* 字形命中与滚动条分开，短公式周围的空白保留原编辑面命中。 */
 .mp-cell-math-preview.is-interactive { pointer-events: auto; }
-.mp-cell-math-preview .katex { font-size: 1em; }
+.mp-cell-math-preview .katex { font-size: 1em; pointer-events: auto; cursor: text; }
 .mp-cell-math-preview .katex-display { margin: 0; text-align: left; }
 .mp-cell-math-preview .katex-display > .katex { text-align: left; }
 .mp-cell-math-preview::-webkit-scrollbar { height: 3px; width: 3px; }
@@ -9840,7 +9993,7 @@ table.mp-row th { background: var(--mp-capsule); font-weight: 500; }
    色值全部由主题变量派生（--mp-primary），不写死色值。 */
 table.mp-row tr.mp-sel-row > th, table.mp-row tr.mp-sel-row > td { background: color-mix(in srgb, var(--mp-primary) 16%, transparent) !important; }
 table.mp-row td.mp-sel-col, table.mp-row th.mp-sel-col { background: color-mix(in srgb, var(--mp-primary) 13%, transparent) !important; }
-table.mp-row tr.mp-cell-drag-selected > *, table.mp-row tr.mp-src-sel > th, table.mp-row tr.mp-src-sel > td { background: color-mix(in srgb, var(--mp-sel) 38%, transparent) !important; }
+table.mp-row .mp-cell-drag-selected, table.mp-row tr.mp-src-sel > th, table.mp-row tr.mp-src-sel > td { background: color-mix(in srgb, var(--mp-sel) 38%, transparent) !important; }
 .mp-table-wrap.mp-sel-table { outline: 2px solid color-mix(in srgb, var(--mp-primary) 55%, transparent); outline-offset: -2px; border-radius: 3px; }
 /* 补全菜单（数学命令 / 块片段）：色值全部由主题变量派生，深浅与用户自带主题自适应 */
 .mp-complete { position: fixed; z-index: 50; min-width: 200px; max-height: 264px; overflow-y: auto;
@@ -11284,6 +11437,10 @@ function tableBarReadSource(t) {
  * 安全可选 field 读；t=null 普通热路径零 field 读、零扫描。 */
 function scheduleTableChrome() {
   if (!view) return;
+  if (view.state.field(tablePointerFreezeField, false)?.cellDrag) {
+    if (tableBarVisible) { hideTableBar(); tableBarKey = ""; }
+    return;
+  }
   const t = tableBarTarget();
   const reading = document.documentElement.dataset.mpReading === "1";
   const source = reading ? null : tableBarReadSource(t);
@@ -11490,7 +11647,12 @@ function boot(content) {
         imgPreviewField,       // 【图片】资源代次变化时让 retained/inline 图片重建
         imageAtomicRanges, // 【图片】长 data URI 的图当原子区间（方向键整块跳过）
         mathPointerSelectionSnap, // 【公式】指针/键盘选区跨公式边界时整块吸附（Shift+点击豁免）
-        tableWidgetSource, cellDragTint,
+        renderedTableSelection, tableWidgetSource, cellDragTint,
+        EditorView.widgetDrawsSelection.compute([tablePointerFreezeField, "selection"], state => {
+          if (!state.field(tablePointerFreezeField)?.cellDrag || state.selection.main.empty) return false;
+          const range = state.selection.main, table = tableContaining(state, range.from);
+          return !!table && range.to <= table.to;
+        }),
         tableDecorations, // 表格投影：Excel 式格内编辑；无格归属的 separator 原生选区显示源码
         cellBackgroundClick,
         editorContentDragDisabled,
