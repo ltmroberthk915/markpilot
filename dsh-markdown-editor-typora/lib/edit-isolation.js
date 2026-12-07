@@ -1,26 +1,6 @@
-// Context isolation for the MarkPilot "修改此处" (selection edit) submission.
-//
-// The client sends one normal Session prompt that carries a short-lived
-// `mp-edit:<nonce>` marker. The host plugin claims that single submission in an
-// `agent/pre-step` listener BEFORE the main loop builds its request:
-//   · downstream pre-step hooks still run first (they may reject the step);
-//   · only this plugin's marked submission is consumed; messages already
-//     filtered by those hooks are never resurrected;
-//   · the edit itself runs as an independent, history-free model call through
-//     `ctx.llm.stream()` with only the edit payload (plus a bounded excerpt of
-//     the *relevant* recent discussion when the user explicitly asked for it);
-//   · the model's `markdown` tool call goes through the official
-//     `ctx.tools.execute()` pipeline, so restrictions, `tools/pre-execute`,
-//     approvals, timeouts and cancellation behave exactly like a normal
-//     markdown call;
-//   · the visible instruction and result are appended to the parent Session as
-//     a user message and a plugin notice, so they survive a refresh;
-//   · the pre-step decision then enters the turn with no messages, so the
-//     parent model is never called for this turn.
-//
-// No existing session log, checkpoint, or surface entry is rewritten. The
-// parent conversation keeps its full history and ordinary chat still sees it.
-
+// A marked submission generates a text-only proposal. Only the editor review service
+// can apply it to the captured live buffer. The parent chat retains its history.
+import { planDocumentInsertion } from './documents-service.js';
 import { randomUUID } from 'node:crypto';
 import { extractDiscussionExcerpt } from './discussion-excerpt.js';
 
@@ -31,39 +11,8 @@ export const EDIT_ISOLATION_VERSION = 2;
 const RECORD_TTL_MS = 10 * 60 * 1000;
 const TERMINAL_TTL_MS = 2 * 60 * 1000;
 const MAX_PAYLOAD_CHARS = 192 * 1024;
-const MAX_TOOL_STEPS = 3;
 const EDIT_TIMEOUT_MS = 4 * 60 * 1000;
-
-const SYSTEM_PROMPT = 'Apply exactly one edit to the selected Markdown text with the markdown tool.';
-
-const MARKDOWN_TOOL = Object.freeze({
-  name: 'markdown',
-  description: 'Read or replace the captured Markdown selection through the editor authority.',
-  parameters: {
-    type: 'object',
-    properties: {
-      action: { type: 'string', enum: ['editSelection', 'readSelection'] },
-      path: { type: 'string', description: 'Absolute path of the edited document.' },
-      selectionId: { type: 'string', description: 'Host capture id shown in the user message.' },
-      newString: { type: 'string', description: 'Complete replacement text for a single-range selection.' },
-      replacements: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'One replacement per captured range, in original order.',
-      },
-    },
-    required: ['action'],
-    additionalProperties: false,
-  },
-});
-
-const INSERT_TOOL = {
-  name: 'markdown', description: '在已绑定的目标章节中插入文字。原选区仅作资料。',
-  parameters: { type: 'object', properties: {
-    action: { type: 'string', enum: ['insert', 'readSelection'] },
-    newString: { type: 'string', description: '要增加的 Markdown 正文' },
-  }, required: ['action'], additionalProperties: false },
-};
+const PROPOSAL_PROMPT = 'Return only valid JSON, without a code fence. Propose Markdown, do not call tools. Preserve TeX and meaning unless the user requests changes. For each selected range return its complete proposed replacement in order: {"replacements":["..."]}. For a request to append a translation, retain the original and add the translation after it. If a separate insertion destination is specified, return only the new material in {"append":"..."}.';
 
 function nowMs(now) {
   return typeof now === 'function' ? now() : Date.now();
@@ -98,25 +47,10 @@ function messageText(message) {
   return '';
 }
 
-function contentText(content) {
-  const blocks = Array.isArray(content) ? content : [];
-  return blocks.filter((block) => block && block.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text).join('\n');
-}
-
-function markerNonce(message) {
-  if (!message || message.role !== 'user') return '';
-  const source = message.source && typeof message.source === 'object' ? message.source : {};
-  if (typeof source.rpcId === 'string' && source.rpcId.startsWith(EDIT_RPC_PREFIX)) {
-    return source.rpcId.slice(EDIT_RPC_PREFIX.length);
-  }
-  return '';
-}
-
 /**
  * Identify candidate markers. A request-id marker is ours by construction; a
- * text-only marker is only ours when it exactly matches a held record's
- * payload, so forged `[[mp-edit:...]]` user text is left alone.
+ * text-only marker is only ours when it exactly matches an armed marker in its originating
+ * session, so forged `[[mp-edit:...]]` user text is left alone.
  *
  * @param {object} message - claimed user message.
  * @returns {{ nonce: string, via: 'rpc' | 'text', text?: string } | null}
@@ -129,19 +63,13 @@ function markerInfo(message) {
   }
   const text = messageText(message);
   if (!text.startsWith(EDIT_MARKER_PREFIX)) return null;
-  const end = text.indexOf(']]\n');
+  const end = text.indexOf(']]');
   if (end < 0) return null;
   return { nonce: text.slice(EDIT_MARKER_PREFIX.length, end), via: 'text', text };
 }
 
 function markerText(nonce) {
   return EDIT_MARKER_PREFIX + nonce + ']]\n';
-}
-
-function clipText(text, limit) {
-  const value = String(text || '');
-  if (value.length <= limit) return value;
-  return value.slice(0, Math.max(0, limit - 1)) + '…';
 }
 
 function referenceBlock(excerpt) {
@@ -155,24 +83,15 @@ function lineSpan(record) {
 }
 
 function instructionText(record) {
-  const preview = clipText(record.selectionText, 400);
   return [
     `修改此处：${record.displayPath || record.path}${lineSpan(record)}`,
     '',
     record.intent,
-    ...(preview ? ['', '选中内容（节选）：', preview] : []),
   ].join('\n');
 }
 
-function successText(record, outcome) {
-  const value = outcome.value && typeof outcome.value === 'object' ? outcome.value : {};
-  const modelText = typeof outcome.text === 'string' ? outcome.text.trim() : '';
-  const changed = value.changed === false ? '内容没有变化' : '已完成修改';
-  const head = modelText || `${changed}（${record.displayPath || record.path}${lineSpan(record)}）。`;
-  const note = value.saved === true
-    ? '修改已写盘。'
-    : '修改已进入编辑器缓冲区，尚未写盘；可在编辑器中查看差异、撤销或保留保存。';
-  return `${head}\n\n${note}`;
+function successText(outcome) {
+  return outcome.text || '建议已生成，可在正文中审阅。';
 }
 
 function failureText(error) {
@@ -319,6 +238,10 @@ export function createEditIsolation(options = {}) {
       intent,
       destination: captured.value.destination,
       selectionText,
+      ranges: ranges.map(({from,to,text}) => ({from,to,text})),
+      baseRevision: captured.value.originRevision,
+      direct: payload.mode === "direct",
+      editorClient: payload.editorClient,
       lineStart,
       lineEnd,
       explicitReference: payload?.explicitReference === true,
@@ -431,51 +354,11 @@ export function createEditIsolation(options = {}) {
     }
   }
 
-  async function executeTool(tools, agent, modelSelection, toolSet, call, args, signal) {
-    const request = {
-      type: 'tool-call',
-      id: call.id || uuid(),
-      name: 'markdown',
-      arguments: JSON.stringify(args),
-    };
-    let batch;
-    try {
-      const run = () => tools.execute({
-        calls: [request],
-        signal,
-        agent,
-        toolSet,
-        // No log: this call happens outside the parent model's step, so it
-        // must not commit root tool/call and tool/result events.
-      });
-      batch = options.runSelection
-        ? await options.runSelection(toolSet, { agent, callId: request.id, args }, run)
-        : await run();
-    } catch (error) {
-      return coded(error?.code || 'MP_EDIT_TOOL', String(error?.message || error));
-    }
-    const first = Array.isArray(batch?.results) ? batch.results[0] : null;
-    if (!first || !first.result) return coded('MP_EDIT_TOOL', '工具没有返回结果');
-    const result = first.result;
-    if (result.isError) {
-      return coded('MP_EDIT_TOOL', contentText(result.content) || '工具调用失败');
-    }
-    const value = result.value;
-    if (!value || value.ok !== true) {
-      return failureOf(value, 'MP_EDIT_TOOL', contentText(result.content) || '工具调用失败');
-    }
-    return { ok: true, value, content: result.content };
-  }
-
   async function run(record, payload, signal) {
     if (!record.armed || !record.payload) return coded('MP_EDIT_NOT_ARMED', '修改请求尚未就绪');
     const llm = getService('llm');
     if (!llm || typeof llm.stream !== 'function') {
       return coded('MP_EDIT_LLM_UNAVAILABLE', '宿主没有可用的模型服务（隔离修改需要 ctx.llm）');
-    }
-    const tools = getService('tools');
-    if (!tools || typeof tools.execute !== 'function' || typeof tools.resolve !== 'function') {
-      return coded('MP_EDIT_TOOLS_UNAVAILABLE', '宿主没有可用的工具调度服务（隔离修改需要 ctx.tools）');
     }
     const agent = payload?.agent;
     if (!agent || !agent.session) return coded('MP_EDIT_NO_AGENT', '修改请求没有可用的会话');
@@ -492,17 +375,9 @@ export function createEditIsolation(options = {}) {
     }, EDIT_TIMEOUT_MS);
     timer.unref?.();
     const runSignal = combinedSignal(signal, record.controller.signal, timeout.signal);
-    let toolSet = null;
     try {
-      try {
-        toolSet = await tools.resolve({ agent, modelSelection: selection, signal: runSignal });
-      } catch (error) {
-        return coded(error?.code || 'MP_EDIT_TOOL_ACTIVATION', String(error?.message || error));
-      }
-      if (typeof tools.get === 'function' && tools.get('markdown', agent, toolSet) === undefined) {
-        return coded('MP_EDIT_TOOL_DISABLED', '当前对话的 markdown 工具不可用（可能被禁用或限制）');
-      }
-
+      const base = await options.documents.readReviewBuffer(record.path);
+      if (base.revision !== record.baseRevision) return coded('MP_EDIT_STALE', '选区已经改变，请重新选中原文');
       const messages = [];
       if (record.explicitReference) {
         const query = [record.intent, record.selectionText, record.path].join('\n');
@@ -518,98 +393,50 @@ export function createEditIsolation(options = {}) {
           return coded('MP_EDIT_REFERENCE_EMPTY', '没有找到与本次修改相关的最近讨论');
         }
       }
-      messages.push({ role: 'user', content: [{ type: 'text', text: record.payload }] });
-
-      for (let stepIndex = 0; stepIndex < MAX_TOOL_STEPS; stepIndex += 1) {
-        if (runSignal && runSignal.aborted) {
-          if (timeout.signal.aborted) return coded('MP_EDIT_TIMEOUT', '修改超时');
-          return { ok: false, cancelled: true, error: { code: 'MP_EDIT_CANCELLED', message: '已停止修改' } };
-        }
-        const request = {
-          provider: selection.provider,
-          model: selection.model,
-          messages,
-          system: record.destination ? 'Use markdown insert exactly once to add new material to the bound destination. The selection is source material.' : SYSTEM_PROMPT,
-          tools: [record.destination ? INSERT_TOOL : MARKDOWN_TOOL],
-          signal: runSignal,
-          sessionId: agent.id,
-        };
-        if (selection.reasoningEffort !== undefined) request.reasoningEffort = selection.reasoningEffort;
-        if (agent.options && Number.isSafeInteger(agent.options.maxTokens) && agent.options.maxTokens > 0) {
-          request.maxTokens = agent.options.maxTokens;
-        }
-        const streamed = await streamOnce(llm, request, runSignal);
-        if (!streamed.ok) {
-          if (timeout.signal.aborted) return coded('MP_EDIT_TIMEOUT', '修改超时');
-          return streamed;
-        }
-        if (!streamed.toolCalls.length) {
-          return coded('MP_EDIT_NO_TOOL_CALL', '模型没有调用 ' + (record.destination ? 'insert' : 'editSelection'));
-        }
-        if (streamed.toolCalls.length > 1) {
-          return coded('MP_EDIT_TOOL_BATCH', '模型一次返回了多个工具调用');
-        }
-        const call = streamed.toolCalls[0];
-        if (call.name !== 'markdown') return coded('MP_EDIT_TOOL', '模型调用了不支持的工具：' + call.name);
-        let args;
-        try {
-          args = JSON.parse(call.arguments || '{}');
-        } catch {
-          return coded('MP_EDIT_TOOL_ARGS', '工具参数不是有效 JSON');
-        }
-        const action = typeof args?.action === 'string' ? args.action : '';
-        if (action === 'readSelection') {
-          if (runSignal && runSignal.aborted) return { ok: false, cancelled: true, error: { code: 'MP_EDIT_CANCELLED', message: '已停止修改' } };
-          const read = await executeTool(tools, agent, selection, toolSet, call,
-            { action: 'readSelection', path: record.path, selectionId: record.selectionId }, runSignal);
-          if (!read.ok) {
-            if (timeout.signal.aborted) return coded('MP_EDIT_TIMEOUT', '修改超时');
-            return read;
-          }
-          messages.push({
-            role: 'assistant',
-            content: [{ type: 'tool-call', id: call.id || uuid(), name: 'markdown', arguments: call.arguments }],
-            source: { kind: 'model', provider: selection.provider, model: selection.model },
-            id: uuid(),
-          });
-          messages.push({
-            role: 'tool',
-            content: read.content,
-            source: { kind: 'tool', callId: call.id || '' },
-            toolCallId: call.id || '',
-            id: uuid(),
-          });
-          continue;
-        }
-        if (action === (record.destination ? 'insert' : 'editSelection')) {
-          // Re-check cancellation not only before dispatch but also inside the
-          // official tool pipeline; the tool receives this same signal and its
-          // write path observes it.
-          if (runSignal && runSignal.aborted) return { ok: false, cancelled: true, error: { code: 'MP_EDIT_CANCELLED', message: '已停止修改' } };
-          const editArgs = { action, path: record.path, selectionId: record.selectionId };
-          if (typeof args?.newString === 'string') editArgs.newString = args.newString;
-          if (!record.destination && Array.isArray(args?.replacements) && args.replacements.every((value) => typeof value === 'string')) {
-            editArgs.replacements = args.replacements;
-          }
-          const edited = await executeTool(tools, agent, selection, toolSet, call, editArgs, runSignal);
-          if (!edited.ok) {
-            if (timeout.signal.aborted) return coded('MP_EDIT_TIMEOUT', '修改超时');
-            return edited;
-          }
-          return { ok: true, value: edited.value, content: edited.content, text: streamed.text };
-        }
-        return coded('MP_EDIT_TOOL_ACTION', '模型调用了不支持的动作：' + action);
-      }
-      return coded('MP_EDIT_TOOL_STEPS', '模型工具调用步数过多');
+      messages.push({ role: 'user', content: [{ type: 'text', text: JSON.stringify({
+        instruction: record.intent, selectedMarkdown: record.ranges.map(r => r.text),
+        insertionDestination: record.destination?.title || null,
+      }) }] });
+      const request = {
+        provider: selection.provider, model: selection.model, system: PROPOSAL_PROMPT,
+        messages, tools: [], signal: runSignal, sessionId: agent.id,
+      };
+      if (selection.reasoningEffort !== undefined) request.reasoningEffort = selection.reasoningEffort;
+      if (Number.isSafeInteger(agent.options?.maxTokens) && agent.options.maxTokens > 0) request.maxTokens = agent.options.maxTokens;
+      const streamed = await streamOnce(llm, request, runSignal);
+      if (!streamed.ok) return streamed;
+      if (runSignal?.aborted) return coded('MP_EDIT_CANCELLED', '已停止修改');
+      if (streamed.attemptedTool) return coded('MP_EDIT_FORMAT', '模型返回了工具调用，未执行');
+      const raw = streamed.text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, '$1');
+      let response;
+      try { response = JSON.parse(raw); } catch { return coded('MP_EDIT_FORMAT', '模型没有返回可审阅的修改建议'); }
+      let ranges;
+      if (record.destination && typeof response?.append === 'string') {
+        const d = record.destination;
+        const change = planDocumentInsertion(base.text, { position: d.position, ...(d.id ? {heading:d.title} : {}), newString:response.append }, d.id);
+        ranges = [{ from:change.from, to:change.to, text:'', replacement:change.insert }];
+      } else if (!record.destination && Array.isArray(response?.replacements) && response.replacements.length === record.ranges.length && response.replacements.every(r => typeof r === 'string')) {
+        ranges = record.ranges.map((r,i) => ({ ...r, replacement: response.replacements[i].replace(/\r\n?/g,'\n') }));
+      } else return coded('MP_EDIT_FORMAT', '建议与选区数量或目标位置不符');
+      const staged = await options.proposals.stage({
+        path: record.path, requestId: record.nonce, baseText: base.text, baseRevision: base.revision,
+        ranges, direct: record.direct, signal: runSignal, editorClient: record.editorClient,
+      });
+      if (!staged.ok) return staged;
+      const pending = staged.value.items.some(item => item.id.startsWith(record.nonce + ':'));
+      let message = '选区无需修改。';
+      if (staged.value.applied) message = '修改已应用到正文。';
+      else if (pending) message = record.direct
+        ? '原文在生成期间有变化，建议已保留，请在正文中审阅。'
+        : '修改建议已就绪，可在正文中逐项审阅。';
+      return { ok: true, value: { message }, text: message };
     } finally {
-      try { if (toolSet && typeof toolSet.dispose === 'function') toolSet.dispose(); } catch { /* 已清理 */ }
       clearTimeout(timer);
     }
   }
 
   async function streamOnce(llm, request, signal) {
-    const toolCalls = [];
-    const deltaCalls = new Map();
+    let attemptedTool = false;
     let finish;
     let text = '';
     let deltaText = '';
@@ -621,23 +448,13 @@ export function createEditIsolation(options = {}) {
           continue;
         }
         if (chunk.type === 'tool-call-delta') {
-          const key = Number.isSafeInteger(chunk.index) ? chunk.index : 0;
-          const prior = deltaCalls.get(key) || { id: '', name: '', arguments: '' };
-          deltaCalls.set(key, {
-            id: prior.id || String(chunk.id || ''),
-            name: prior.name || String(chunk.name || ''),
-            arguments: prior.arguments + String(chunk.argumentsDelta || ''),
-          });
+          attemptedTool = true;
           continue;
         }
         if (chunk.type === 'block-end') {
           const block = chunk.block;
           if (block && block.type === 'tool-call') {
-            toolCalls.push({
-              id: String(block.id || ''),
-              name: String(block.name || ''),
-              arguments: String(block.arguments || ''),
-            });
+            attemptedTool = true;
           } else if (block && block.type === 'text' && typeof block.text === 'string') {
             text += block.text;
           }
@@ -656,12 +473,7 @@ export function createEditIsolation(options = {}) {
       const failure = finish.failure && typeof finish.failure === 'object' ? finish.failure : {};
       return coded(failure.code || 'MP_EDIT_LLM', failure.message || '模型调用失败');
     }
-    if (!toolCalls.length && deltaCalls.size) {
-      for (const call of deltaCalls.values()) {
-        if (call.name) toolCalls.push(call);
-      }
-    }
-    return { ok: true, toolCalls, text: text || deltaText };
+    return { ok: true, attemptedTool, text: text || deltaText };
   }
 
   async function preStep(payload, next) {
@@ -707,7 +519,7 @@ export function createEditIsolation(options = {}) {
     //   · an rpc-id marker is ours by construction (and is dropped fail-safe if
     //     its record is gone/expired/wrong-session);
     //   · a text-only marker is ours only when a held record exists for this
-    //     session and the message text exactly equals marker + recorded payload;
+    //     session and its text exactly matches the armed marker or legacy payload;
     //   · `next()` must still have admitted the marker message (approvedIds).
     const owners = [];
     const valid = [];
@@ -741,7 +553,7 @@ export function createEditIsolation(options = {}) {
       if (!record) continue;
       if (record.sessionId !== agentId) continue;
       if (record.status !== 'held' || record.expiresAt <= at || !record.armed) continue;
-      if (info.text !== markerText(info.nonce) + record.payload) continue;
+      if (info.text.trimEnd() !== markerText(info.nonce).trimEnd() && info.text !== markerText(info.nonce) + record.payload) continue;
       owners.push(message);
       if (!approvedIds.has(message.id)) {
         finish(record, 'failed', undefined, { code: 'MP_EDIT_FILTERED', message: '修改请求被宿主过滤' });
@@ -803,7 +615,7 @@ export function createEditIsolation(options = {}) {
       outcome = coded(error?.code || 'MP_EDIT_FAILED', String(error?.message || error));
     }
     if (outcome.ok === true) {
-      persistResult(record, agent, successText(record, outcome));
+      persistResult(record, agent, successText(outcome));
       finish(record, 'done', outcome.value, null);
     } else if (outcome.cancelled === true) {
       persistResult(record, agent, cancelText());

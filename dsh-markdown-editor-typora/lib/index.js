@@ -1,3 +1,4 @@
+import { createProposalReview } from './proposal-review.js';
 // dsh-markdown-editor-typora 宿主半边（DSH 0.2.1 契约版）：
 //   renderer-cm6 静态路由 + 版本守卫编辑面 API（open/save/stat/edit）+ SSE watch + markdown 模型工具。
 //
@@ -357,7 +358,7 @@ const ARTICLE_METHODS = new Set([
   'bind', 'unbind', 'aiStatus', 'aiDiag', 'aiRewrite', 'aiRewriteCancel',
   'wxStatus', 'wxConfigure', 'wxClear', 'wxVerify', 'wxPickCover', 'wxCreateDraft', 'wxAcknowledge',
 ]);
-const KNOWN_ENDPOINTS = new Set(['open', 'save', 'stat', 'edit', 'live', 'reading', 'docs/create', 'docs/saveAs', 'documents.fileState', 'documents.locate', 'documents.session', 'documents.recoveryList', 'documents.recoveryRead', 'documents.recoveryDiscard', 'docs/recent', 'docs/archive', 'documents.read', 'documents.applyEdits', 'documents.state', 'documents.reconcile', 'documents.recover', 'documents.discardRecovery', 'documents.undoGroup', 'documents.merge3', 'documents.reviewGroup', 'documents.reviewGroups', 'documents.undoGroups', 'documents.conflictOpen', 'documents.conflictResolve', 'documents.conflictCancel', 'documents.draftMirror', 'documents.draftRead', 'documents.draftClear', 'documents.reference', 'documents.answerOffer', 'documents.writeAnswer', 'documents.captureSelection', 'documents.readSelection', 'documents.editSelection', 'documents.editPrepare', 'documents.editArm', 'documents.editStatus', 'documents.editAbort', 'export/pdf', 'export/pdfCancel', 'diag']);
+const KNOWN_ENDPOINTS = new Set(['open', 'save', 'stat', 'edit', 'live', 'reading', 'docs/create', 'docs/saveAs', 'documents.fileState', 'documents.locate', 'documents.session', 'documents.recoveryList', 'documents.recoveryRead', 'documents.recoveryDiscard', 'docs/recent', 'docs/archive', 'documents.read', 'documents.applyEdits', 'documents.state', 'documents.reconcile', 'documents.recover', 'documents.discardRecovery', 'documents.undoGroup', 'documents.merge3', 'documents.reviewGroup', 'documents.reviewGroups', 'documents.undoGroups', 'documents.conflictOpen', 'documents.conflictResolve', 'documents.conflictCancel', 'documents.draftMirror', 'documents.draftRead', 'documents.draftClear', 'documents.reference', 'documents.answerOffer', 'documents.writeAnswer', 'documents.captureSelection', 'documents.readSelection', 'documents.editSelection', 'documents.editPrepare', 'documents.editArm', 'documents.editStatus', 'documents.editAbort', 'documents.proposalList', 'documents.proposalDecide', 'export/pdf', 'export/pdfCancel', 'diag']);
 const SESSION_MUTATING_ENDPOINTS = new Set(['open', 'save', 'edit', 'documents.writeAnswer', 'live', 'docs/create', 'docs/saveAs', 'docs/archive', 'documents.applyEdits', 'documents.recover', 'documents.discardRecovery', 'documents.undoGroup', 'documents.undoGroups', 'documents.merge3', 'documents.reviewGroup', 'documents.conflictResolve', 'documents.conflictCancel', 'documents.draftMirror', 'documents.draftClear']);
 /** 最近一次客户端布局诊断（仅当页面 URL 带 &mpdiag=1 时上报；生产不会有）。内存里只留最后一份。 */
 let lastDiag = null;
@@ -974,6 +975,11 @@ export function createHost(options = {}) {
     sandboxMode: fs.sandboxMode,
     log,
   });
+  const proposals = createProposalReview({
+    directory: options.proposalsDirectory || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'data', 'markpilot', 'proposals'),
+    readLive: documents.readReviewBuffer,
+    applyLive: documents.applyReviewBuffer,
+  });
   const documentSessions = createSessionManager();
   let sessionGeneration = 0;
   function invalidateSessions() { sessionGeneration += 1; documentSessions.clear(); }
@@ -1012,7 +1018,7 @@ export function createHost(options = {}) {
     read: (path, key) => dispatch('documents.read', {path}, MODEL_TOOL, { agent: {session: answerSession(key)} }),
     apply: (payload, key, internal) => dispatch('documents.applyEdits', payload, MODEL_TOOL, {agent: {session: answerSession(key)}}, internal),
   });
-  const hostInternals = { watchers, liveStreams, lookupDocument, documents, fileIdentities, editIsolation: null, referenceScope };
+  const hostInternals = { watchers, liveStreams, lookupDocument, documents, proposals, fileIdentities, editIsolation: null, referenceScope };
 
   /* ── 工作台 article/*（选区 AI + 公众号草稿箱）──────────────────────────────
    * 文档权威只有一处：`readingTarget()` —— 它只认**本 host 实例经编辑器 open() 打开过**
@@ -2196,6 +2202,10 @@ export function createHost(options = {}) {
         case 'documents.editSelection':
           if (authority !== MODEL_TOOL) return badRequest('model tool authority required');
           return await documents.editSelection(payload, invocation, invocation?.policy, execution);
+        case 'documents.proposalList':
+        case 'documents.proposalDecide':
+          if (authority === MODEL_TOOL) return badRequest('review is editor-only');
+          return endpoint === 'documents.proposalList' ? await proposals.list(payload) : await proposals.decide(payload);
         case 'documents.editPrepare':
           if (authority === MODEL_TOOL) return badRequest('editPrepare is editor-only');
           if (!hostInternals.editIsolation) return { ok: false, error: { code: 'MP_EDIT_UNAVAILABLE', message: '当前宿主未安装隔离修改服务' } };
@@ -2544,6 +2554,7 @@ export function createHost(options = {}) {
   function close() {
     closed=true;
     try { articleService.close(); } catch { /* 在途润色停流失败不影响关闭 */ }
+    proposals.close();
     try { reading.close(); } catch { /* position store is optional */ }
     // 先放本 host 自己的资源（leases → SSE → watchers），再离场代际计数：
     // 已接纳的异步 save 排空后才可能触发旧代资源关闭（scheduleHostRetirement）。
@@ -2800,7 +2811,7 @@ export function apply(ctx, config = {}) {
     const isolation = createEditIsolation({
       ctx,
       documents: host._internals.documents,
-      runSelection: host._internals.referenceScope.runSelection,
+      proposals: host._internals.proposals,
       log,
     });
     host._internals.editIsolation = isolation;

@@ -1484,17 +1484,14 @@ function applyMirrorDelta(mirror,event){
       }
     }
 
-    /**
-     * 「修改此处」提交弹窗：
-     *   - 主按钮只提交一次：提交中禁用输入/取消/再次点击，双击不会发两条；
-     *   - 成功才收起；失败保留原指令并显示原因，用户可重试；
-     *   - 取消 / 空白指令不调用 onSubmit，不发送任何内容。
-     * onSubmit(intent) 由调用方负责解析会话、构造受限目标和调用宿主发送接口；
-     * 它返回 { ok:true } 或 { ok:false, message }。
-     */
     function mp208OpenIntentDialog(options) {
       const opts = options || {};
       if (!document || !document.body) return Promise.resolve(null);
+      const existing = document.querySelector("[data-mp208-intent]");
+      if (existing) {
+        existing.querySelector("[data-mp208-edit-resume]")?.click();
+        return Promise.resolve({ alreadyOpen: true });
+      }
       const previous = document.activeElement;
       return new Promise((resolve) => {
         let done = false;
@@ -1507,32 +1504,21 @@ function applyMirrorDelta(mirror,event){
         card.setAttribute("role", "dialog");
         card.setAttribute("aria-modal", "true");
         card.setAttribute("aria-labelledby", "mp208-edit-title");
-        card.style.cssText = "width:min(560px,88vw);max-height:80vh;overflow:auto;border-radius:12px;padding:16px;";
+        card.style.cssText = "width:min(360px,calc(100vw - 32px));box-sizing:border-box;max-height:80vh;overflow:auto;border-radius:12px;padding:16px;";
         styleReferenceDialog(overlay);
         const title = document.createElement("div");
         title.id = "mp208-edit-title";
         title.textContent = "修改此处";
         title.style.cssText = "font-weight:650;font-size:15px;margin-bottom:6px";
         const meta = document.createElement("div");
-        meta.textContent = (opts.path || "") + " · 第 " + opts.lineStart + (opts.lineEnd !== opts.lineStart ? "–" + opts.lineEnd : "") + " 行";
+        meta.textContent = String(opts.path || "").split(/[\\/]/).pop() + " · 第 " + opts.lineStart + (opts.lineEnd !== opts.lineStart ? "–" + opts.lineEnd : "") + " 行";
         meta.className = "mp-reference-secondary";
-        meta.style.cssText = "font-size:12px;margin-bottom:10px;overflow-wrap:anywhere";
-        const preview = document.createElement("pre");
-        preview.textContent = String(opts.text || "").slice(0, 400) + (String(opts.text || "").length > 400 ? "\n…" : "");
-        preview.style.cssText = "margin:0 0 10px;padding:8px;max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-word;border-radius:8px;font:11.5px/1.45 ui-monospace,Consolas,monospace";
-        const label = document.createElement("div");
-        label.textContent = "说明要怎么改";
-        label.className = "mp-reference-secondary";
-        label.style.cssText = "font-size:12px;margin-bottom:4px";
+        meta.style.cssText = "font-size:12px;margin-bottom:8px;overflow-wrap:anywhere";
         const input = document.createElement("textarea");
-        input.placeholder = "例如：把这段推导改成矩阵形式，保留结论";
+        input.placeholder = "想怎么修改？";
         input.maxLength = MP208_MAX_EDIT_INTENT;
         input.setAttribute("aria-label", "说明要怎么改");
-        input.style.cssText = "width:100%;min-height:96px;box-sizing:border-box;resize:vertical;padding:8px;border-radius:8px;font:inherit";
-        const note = document.createElement("div");
-        note.textContent = "默认只提交这段选区和这次说明；要沿用当前对话，可写「参考刚才的讨论」。输入框里已有的草稿和附件不会被发送，也不会被覆盖。";
-        note.className = "mp-reference-secondary";
-        note.style.cssText = "font-size:12px;line-height:1.5;margin-top:6px";
+        input.style.cssText = "width:100%;height:60px;min-height:44px;box-sizing:border-box;resize:vertical;padding:8px;border-radius:8px;font:inherit";
         const errorLine = document.createElement("div");
         errorLine.setAttribute("role", "alert");
         errorLine.style.cssText = "font-size:12px;line-height:1.5;margin-top:8px;min-height:0;display:none";
@@ -1553,24 +1539,62 @@ function applyMirrorDelta(mirror,event){
             setBusy(false);
           });
           card.insertBefore(select, errorLine);
-          select.focus();
+          if (!collapsed) select.focus();
         }
         const cancel = document.createElement("button");
         cancel.type = "button"; cancel.textContent = "取消";
         cancel.setAttribute("data-mp208-edit-cancel", "1");
         const submit = document.createElement("button");
-        submit.type = "button"; submit.textContent = "提交给对话";
+        submit.type = "button"; submit.textContent = opts.direct ? "直接应用" : "生成建议";
         submit.setAttribute("data-mp208-edit-submit", "1");
-        submit.setAttribute("aria-label", "把这段选区和修改说明提交给当前对话");
-        submit.title = "提交给当前对话；不会发送输入框里已有的草稿或附件";
+        submit.setAttribute("aria-label", opts.direct ? "直接应用" : "生成建议");
+        submit.title = "Enter 提交，Shift+Enter 换行";
         submit.disabled = true;
         submit.setAttribute("data-mp-dialog-primary", "");
+        let collapsed = false;
+        let attempted = false;
+        const resume = document.createElement("button");
+        resume.type = "button";
+        resume.hidden = true;
+        resume.setAttribute("data-mp208-edit-resume", "");
+        resume.setAttribute("aria-live", "polite");
+        resume.style.cssText = "position:fixed;right:16px;bottom:16px;pointer-events:auto";
+        const hide = document.createElement("button");
+        hide.type = "button";
+        hide.textContent = "收起";
+        hide.style.cssText = "float:right";
+        hide.addEventListener("click", () => collapse(true));
+        function syncResume() {
+          resume.textContent = submitting ? "修改中…" : errorLine.textContent ? "修改待处理" : "继续修改";
+          resume.title = meta.textContent;
+        }
+        function collapse(focusButton) {
+          if (collapsed || done) return;
+          collapsed = true;
+          card.hidden = true;
+          resume.hidden = false;
+          overlay.style.pointerEvents = "none";
+          overlay.style.backgroundColor = "transparent";
+          syncResume();
+          if (focusButton) resume.focus({preventScroll:true});
+        }
+        resume.addEventListener("click", () => {
+          if (done) return;
+          collapsed = false;
+          card.hidden = false;
+          resume.hidden = true;
+          overlay.style.pointerEvents = "";
+          overlay.style.backgroundColor = "";
+          (submitting ? hide : input).focus({preventScroll:true});
+        });
         function setError(message) {
           errorLine.textContent = message || "";
           errorLine.style.display = message ? "block" : "none";
+          syncResume();
         }
         function setBusy(busy) {
           submitting = busy === true;
+          syncResume();
           input.disabled = submitting;
           // The edit now runs as an isolated model call, so the dialog stays
           // open while it works and "停止" is a real cancellation channel.
@@ -1578,20 +1602,28 @@ function applyMirrorDelta(mirror,event){
           cancel.textContent = submitting ? "停止" : "取消";
           if (destinationSelect) destinationSelect.disabled = submitting;
           submit.disabled = submitting || input.value.trim().length === 0 || (!!destinationSelect && !control.destinationChoice);
-          submit.textContent = submitting ? "正在修改…" : "提交给对话";
+          submit.textContent = submitting ? "生成中…" : opts.direct ? "直接应用" : "生成建议";
           submit.setAttribute("aria-busy", submitting ? "true" : "false");
         }
         function cleanup(result) {
           if (done) return;
+          const restoreFocus = overlay.contains(document.activeElement);
           done = true;
           try { window.removeEventListener("keydown", onKey, true); } catch (e) { /* ignore */ }
           try { overlay.remove(); } catch (e) { /* ignore */ }
-          try { if (previous && typeof previous.focus === "function") previous.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+          try { if (restoreFocus && previous?.isConnected && typeof previous.focus === "function") previous.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
           resolve(result);
         }
         function onKey(event) {
-          if (event.key === "Escape" && !submitting) { event.preventDefault(); event.stopPropagation(); cleanup(null); }
+          if (event.key === "Escape" && !event.isComposing && !collapsed) { event.preventDefault(); event.stopPropagation(); collapse(true); }
         }
+        input.addEventListener("keydown", (event) => {
+          if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
+              event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat && !submit.disabled) submit.click();
+        });
         input.addEventListener("input", () => {
           if (destinationSelect) { destinationSelect.remove(); destinationSelect = null; control.destinationChoice = null; }
           const ok = input.value.trim().length > 0;
@@ -1599,7 +1631,7 @@ function applyMirrorDelta(mirror,event){
           if (errorLine.style.display !== "none") setError("");
         });
         cancel.addEventListener("click", () => {
-          if (!submitting) { cleanup(null); return; }
+          if (!submitting) { cleanup(attempted ? { dismissed: true } : null); return; }
           if (control.stopped) return;
           control.stopped = true;
           try { if (typeof control.stop === "function") control.stop(); } catch (e) { /* 停止失败仍等待结果 */ }
@@ -1612,7 +1644,9 @@ function applyMirrorDelta(mirror,event){
           setError("");
           control.stopped = false;
           control.stop = null;
+          attempted = true;
           setBusy(true);
+          collapse(true);
           Promise.resolve()
             .then(() => (typeof opts.onSubmit === "function" ? opts.onSubmit(value, control) : { ok: true }))
             .then((result) => {
@@ -1635,12 +1669,13 @@ function applyMirrorDelta(mirror,event){
               setError("提交失败：" + String(error && error.message ? error.message : error) + "；指令已保留，可重试。");
             });
         });
-        overlay.addEventListener("mousedown", (event) => { if (event.target === overlay && !submitting) cleanup(null); });
-        card.appendChild(title); card.appendChild(meta); card.appendChild(preview);
-        card.appendChild(label); card.appendChild(input); card.appendChild(note);
+        overlay.addEventListener("mousedown", (event) => { if (event.target === overlay) collapse(true); });
+        card.appendChild(hide); card.appendChild(title); card.appendChild(meta);
+        card.appendChild(input);
         card.appendChild(errorLine); card.appendChild(actions);
         actions.appendChild(cancel); actions.appendChild(submit);
         overlay.appendChild(card);
+        overlay.appendChild(resume);
         document.body.appendChild(overlay);
         window.addEventListener("keydown", onKey, true);
         try { input.focus(); } catch (e) { /* ignore */ }
@@ -3889,6 +3924,7 @@ const SETTINGS_DEFAULTS = {
   mode: "center",
   chatWidth: 420,
   docsFolder: "",
+  aiEditMode: "review",
   workspaceOpenMode: "recent",
   workspaceEmptyMode: "files",
   workspaceSwitchMode: "follow",
@@ -3960,6 +3996,7 @@ function readSettings(storage) {
     mode: SETTINGS_DEFAULTS.mode,
     chatWidth: SETTINGS_DEFAULTS.chatWidth,
     docsFolder: SETTINGS_DEFAULTS.docsFolder,
+    aiEditMode: SETTINGS_DEFAULTS.aiEditMode,
     workspaceOpenMode: SETTINGS_DEFAULTS.workspaceOpenMode,
     workspaceEmptyMode: SETTINGS_DEFAULTS.workspaceEmptyMode,
     workspaceSwitchMode: SETTINGS_DEFAULTS.workspaceSwitchMode,
@@ -3986,6 +4023,7 @@ function readSettings(storage) {
     var s = JSON.parse(raw);
     if (!s || typeof s !== "object") return out;
     if (typeof s.docsFolder === "string") out.docsFolder = s.docsFolder;
+    if (s.aiEditMode === "direct") out.aiEditMode = "direct";
     if (["recent", "files", "blank"].includes(s.workspaceOpenMode)) out.workspaceOpenMode=s.workspaceOpenMode;
     if (["files", "blank"].includes(s.workspaceEmptyMode)) out.workspaceEmptyMode=s.workspaceEmptyMode;
     if (["follow", "keep"].includes(s.workspaceSwitchMode)) out.workspaceSwitchMode=s.workspaceSwitchMode;
@@ -4021,6 +4059,7 @@ function writeSettings(storage, patch) {
   // 只改其他设置时沿用已有标记，避免把「亲手关闭」冲成默认值。
   if (choseEnabled) next.enabledExplicit = true;
   else next.enabledExplicit = next.enabledExplicit === true;
+  if (next.aiEditMode !== "direct") next.aiEditMode = "review";
   if (!["recent", "files", "blank"].includes(next.workspaceOpenMode)) next.workspaceOpenMode="recent";
   if (!["files", "blank"].includes(next.workspaceEmptyMode)) next.workspaceEmptyMode="files";
   if (!["follow", "keep"].includes(next.workspaceSwitchMode)) next.workspaceSwitchMode="follow";
@@ -8495,6 +8534,12 @@ const __test = {
         h("div", { style: { fontSize: 16, fontWeight: 600, marginBottom: 4 } }, "Markdown 编辑器"),
         h("div", { style: { color: "var(--dsw-alias-label-secondary, #9aa4b2)", marginBottom: 18 } }, "管理文档与编辑布局。修改后自动保存。"),
 
+        h("div", { style: group }, "AI 修改"),
+        h(SettingsField, { label: "修改如何进入正文", hint: "直接应用会改动编辑器正文，仍按现有保存设置落盘。" },
+          h("select", { "aria-label": "修改如何进入正文", value: settings.aiEditMode,
+            style: settingsInputStyle({}), onChange: e => save({aiEditMode: e.target.value}) },
+            h("option", {value:"review"}, "先在正文内审阅"),
+            h("option", {value:"direct"}, "直接应用到编辑器"))),
         h("div", { style: group }, "打开与切换"),
         ...[
           ["workspaceOpenMode","点击 Markdown 时","按当前会话的工作目录打开。",[["recent","最近打开的 Markdown"],["files","工作目录文件列表"],["blank","新空白 Markdown"]]],
@@ -9550,6 +9595,7 @@ const __test = {
             for (const update of updates) {
               if (!update || typeof update.groupId !== "string" || !update.groupId) continue;
               if (!currentLease) continue;
+              if (update.client === "editor-approved" || /^mp-ok-[a-f\d]{26}$/i.test(update.client)) continue;
               if (Array.isArray(update.undoOf)) {
                 if (!sameLease) continue;
                 const version = Number(update.version);
@@ -9814,6 +9860,11 @@ const __test = {
         function takeRemoteGroup(delta) {
           if (!Array.isArray(doc.remoteGroups) || doc.remoteGroups.length === 0) return null;
           const revision = delta && delta.after ? delta.after.sourceRevision : null;
+          if (Object.hasOwn(delta, "remoteGroupId")) {
+            const index = doc.remoteGroups.findIndex(item => item.groupId === delta.remoteGroupId);
+            if (index < 0) return null;
+            return doc.remoteGroups.splice(index,1)[0].groupId;
+          }
           let index = Number.isSafeInteger(revision) ? doc.remoteGroups.findIndex((item) => item.version === revision) : -1;
           if (index < 0) index = 0;
           const entry = doc.remoteGroups.splice(index, 1)[0];
@@ -11662,7 +11713,9 @@ const __test = {
           // 点击时的 captureSelection 只是预检：选区引用有 TTL，而且首页可能
           // 还没有会话可作 owner。真正提交时会在目标会话确定后重新捕获；
           // 这里失败不阻止弹窗，失败原因由提交阶段给出并保留指令。
+          const direct = readSettings(window.localStorage).aiEditMode === "direct";
           const dialog = await mp208OpenIntentDialog({
+            direct,
             path: activeSnap.displayPath || activeSnap.path,
             lineStart: activeSnap.lineStart,
             lineEnd: activeSnap.lineEnd,
@@ -11713,7 +11766,7 @@ const __test = {
               const explicitReference = mp208ExplicitReference(intent);
               let preparedEdit;
               try {
-                preparedEdit = await api("documents.editPrepare", { ...mp208EditPrepareBody(freshSnap, targetSessionId, intent, explicitReference), destinationChoice: control?.destinationChoice });
+                preparedEdit = await api("documents.editPrepare", { ...mp208EditPrepareBody(freshSnap, targetSessionId, intent, explicitReference), destinationChoice: control?.destinationChoice, mode: direct ? "direct" : "review", editorClient:doc.live?.client });
               } catch (error) {
                 preparedEdit = { ok: false, error: { code: "MP_EDIT_PREPARE", message: String(error && error.message ? error.message : error) } };
               }
@@ -11783,7 +11836,7 @@ const __test = {
               const delivery = Object.assign({}, mp208DeliveryFor(targetSessionId), { mode: "queue" });
               const marker = typeof preparedValue.marker === "string" && preparedValue.marker
                 ? preparedValue.marker : ("[[mp-edit:" + nonce + "]]\n");
-              const sent = await sendViaHostSession(targetSessionId, marker + editPayload.text, delivery, rpcId,
+              const sent = await sendViaHostSession(targetSessionId, marker.trimEnd(), delivery, rpcId,
                 () => sameDocument() && visibleSession() === targetSessionId);
               if (!sent.ok) {
                 await api("documents.editAbort", { nonce: nonce }).catch(function () { /* 已清理 */ });
@@ -11811,11 +11864,9 @@ const __test = {
                 return { ok: false, message: "修改失败（" + reason + "）；指令已保留，可重试。" };
               }
               mp208RecordCost("edit", editPayload.meta);
-              const doneNote = explicitReference
-                ? "已参考刚才的讨论完成修改（仅进入编辑器缓冲区；输入框草稿未改动）"
-                : "已完成修改（仅进入编辑器缓冲区；输入框草稿未改动）";
-              post("toast", doneNote);
-              showNotice(doneNote);
+              const doneNote = outcome.value?.message || "修改建议已就绪";
+              window.dispatchEvent(new CustomEvent("mp-proposals-changed", { detail: pathAtCapture }));
+              if (sameDocument()) post("toast", doneNote);
               return { ok: true, sessionId: targetSessionId, mode: sent.mode, nonce: nonce };
             },
           });
@@ -11823,6 +11874,39 @@ const __test = {
             post("toast", "已取消修改请求；未发送任何内容");
             showNotice("已取消修改请求；未发送任何内容");
           }
+        }
+
+        let proposalSequence = 0;
+        let hasProposals = false;
+        let lastProposalVersion = null;
+        async function refreshProposals() {
+          if (!alive() || !doc.absPath || !doc.live) return;
+          const sequence = ++proposalSequence;
+          const result = await api("documents.proposalList", {path:doc.referencePath || doc.absPath}).catch(() => null);
+          if (!alive() || sequence !== proposalSequence) return;
+          if (!result?.ok || !Array.isArray(result.value?.items)) {
+            post("proposal-review", {protocol:2, docToken:doc.token, refreshFailed:true});
+            return;
+          }
+          const items = result.value.items;
+          hasProposals = items.length > 0;
+          post("proposal-review", {protocol:2, docToken:doc.token, items, mode:readSettings(window.localStorage).aiEditMode});
+        }
+        function onProposalsChanged(event) {
+          if (event.detail === doc.absPath) void refreshProposals().catch(() => {});
+        }
+        async function decideProposal(choice) {
+          if (!alive() || !doc.live || choice?.docToken !== doc.token || choice?.protocol !== 2 ||
+              !["accept", "reject"].includes(choice.decision) || typeof choice.id !== "string") return;
+          try {
+            if (choice.decision === "accept") {
+              const flushed = await flushLive();
+              if (!flushed?.ok || !alive()) throw new Error("编辑器正在同步，请稍后再试");
+            }
+            const result = await api("documents.proposalDecide", {path:doc.referencePath || doc.absPath, id:choice.id, decision:choice.decision, editorClient:doc.live?.client});
+            if (!result?.ok) throw new Error(result?.error?.message || "未能处理建议");
+          } catch (error) { if (alive()) post("toast", error.message); }
+          if (alive()) window.dispatchEvent(new CustomEvent("mp-proposals-changed", {detail:doc.absPath}));
         }
 
         function onMessage(event) {
@@ -11855,6 +11939,11 @@ const __test = {
           if (type === "apply-result") { onApplyResult(data.content); return; }
           if (type === "document-delta") { onDelta(data.content); return; }
           if (type === "composition") { onComposition(data.content); return; }
+          if (type === "proposal-decision") { void decideProposal(data.content); return; }
+          if (type === "proposal-refresh") {
+            if (data.content?.protocol === 2 && data.content.docToken === doc.token) void refreshProposals();
+            return;
+          }
           if (type === "live-exchange") { void relayLiveExchange(data.content); return; }
           if (type === "live-leave") {
             const client = data.content && data.content.client;
@@ -11882,6 +11971,13 @@ const __test = {
             const status = content.status;
             if (alive() && status && typeof status === "object") {
               doc.liveStatus = status;
+              if (content.docToken === doc.token && doc.live && status.epoch && !status.pending) {
+                const version = status.epoch + ":" + status.version;
+                if (lastProposalVersion !== version && (lastProposalVersion === null || hasProposals)) {
+                  lastProposalVersion = version;
+                  void refreshProposals().catch(() => {});
+                }
+              }
               const ticket = doc.live;
               const sameLease = !!ticket && typeof status.client === "string" && status.client !== ""
                 && status.client === ticket.client
@@ -12611,8 +12707,9 @@ const __test = {
         doc.reloadDisk = forceReload;
         doc.copyMine = copyMine;
 
+        window.addEventListener("mp-proposals-changed", onProposalsChanged);
         window.addEventListener("message", onMessage);
-        const disposeMessage = () => { try { window.removeEventListener("message", onMessage); } catch (e) { /* 忽略 */ } };
+        const disposeMessage = () => { try { window.removeEventListener("mp-proposals-changed", onProposalsChanged); window.removeEventListener("message", onMessage); } catch (e) { /* 忽略 */ } };
 
         /* 焦点在 iframe 内时，Ctrl+S 由引擎 keymap 处理；焦点在 tab 壳、其它面板
          * 甚至对话输入框时，父窗口在捕获阶段兜住并保存当前可见的 Markdown tab，

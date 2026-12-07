@@ -1574,7 +1574,7 @@ class LiveDocuments {
       const room = db.prepare('SELECT file,epoch,version,saved FROM rooms WHERE epoch=?').get(member.epoch);
       const maxAck = db.prepare('SELECT MAX(ack) AS v FROM clients WHERE epoch=?').get(member.epoch)?.v;
       const unackedAgent = room
-        ? db.prepare("SELECT MAX(version) AS v FROM changes WHERE epoch=? AND client='agent' AND version>?")
+        ? db.prepare("SELECT MAX(version) AS v FROM changes WHERE epoch=? AND (client IN ('agent','editor-approved') OR client GLOB 'mp-ok-*') AND version>?")
             .get(member.epoch, room.saved)?.v
         : null;
       db.prepare('DELETE FROM clients WHERE id=? AND epoch=?').run(client,member.epoch);

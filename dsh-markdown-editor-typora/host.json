@@ -8,8 +8,8 @@
     },
     {
       "path": "live-documents.js",
-      "bytes": 98325,
-      "sha256": "b302adc0042992af1e6c339cbdd804addca5f2b1533f5d445bfd3eae943194d3"
+      "bytes": 98375,
+      "sha256": "22b7904aec8486af183374b4fc0bb81c237433aa3d2fcfb852a3a92c6bcd0c4c"
     },
     {
       "path": "text-codec.js",

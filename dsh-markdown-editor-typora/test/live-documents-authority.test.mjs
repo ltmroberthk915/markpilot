@@ -172,6 +172,21 @@ test('B3-A5 leave keeps an unacknowledged agent edit; an acknowledged one is ret
   assert.equal((await roomRows(w2.dir)).length, 0, 'acknowledged agent room is retired');
 });
 
+test('an accepted proposal survives closing the last editor before its acknowledgement', async () => {
+  const w = await world('original');
+  const live = new LiveDocuments({ directory: w.dir });
+  const member = await live.join(w.file, 'original');
+  await live.append(w.file, {
+    epoch: member.epoch, baseVersion: 0, baseText: 'original',
+    actor: 'mp-ok-' + member.client.replace(/-/g, '').slice(0, 26),
+    changes: [{ from: 0, to: 8, insert: 'accepted' }],
+  });
+  live.leave(member.client);
+  const reopened = await live.join(w.file, 'original');
+  assert.equal(await fs.readFile(reopened.recovered[0].recoveryPath, 'utf8'), 'accepted');
+  live.leave(reopened.client);
+});
+
 test('B3-A6 two instances append the same base: exactly one wins', async () => {
   const w = await world('hello\n');
   const one = new LiveDocuments({ directory: w.dir });

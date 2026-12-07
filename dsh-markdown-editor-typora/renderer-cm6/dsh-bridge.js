@@ -515,12 +515,13 @@
     send('text',{protocol:2,docToken:boundDocToken,id:request.id,session:sessionNow(),lastApply:lastApply,
       composing:!!window.mpEngine.isComposing?.(),text:window.mpEngine.getValue()});
   }
-  function publishUpdate(update,beforeSession,composing){
+  function publishUpdate(update,beforeSession,composing,remoteGroupId){
     if(!boundDocToken || applyFlight || !update.docChanged)return false;
     var changes=[];
     update.changes.iterChanges(function(from,to,_a,_b,inserted){changes.push({from:from,to:to,insert:inserted.toString()});});
     send('document-delta',{protocol:2,docToken:boundDocToken,before:beforeSession,after:sessionNow(),
-      beforeLength:update.startState.doc.length,afterLength:update.state.doc.length,changes:changes,composing:!!composing,lastApply:lastApply});
+      beforeLength:update.startState.doc.length,afterLength:update.state.doc.length,changes:changes,composing:!!composing,lastApply:lastApply,
+      ...(arguments.length >= 4 ? {remoteGroupId:remoteGroupId} : {})});
     return true;
   }
   function publishComposition(composing){
@@ -600,6 +601,10 @@
       }
       liveBound = { docToken: token, nextId: 0, pending: new Map() };
       var transport = {
+        ownsHistory: function (update, client) {
+          return !!update.groupId && typeof client === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(client)
+            && update.client === 'mp-ok-' + client.replace(/-/g,'').slice(0,26);
+        },
         // API.md §2 JoinResult：成功形状必须带 ok:true（facade 对 join 结果按信封判定）。
         join: function () {
           return Promise.resolve({
@@ -666,6 +671,10 @@
     if (event.source !== window.parent || !data || data.__dshmd !== true || data.dir !== 'down') return;
     var type = data.type;
     var content = data.content;
+    if (type === 'proposal-review') {
+      if (boundDocToken && content?.protocol === 2 && content.docToken === boundDocToken) window.mpProposalReview?.(content, send);
+      return;
+    }
     if (content && content.protocol === 2 && typeof type === 'string' && type.indexOf('live-') === 0) { handleLiveControl(type, content); return; }
     if (content && content.protocol === 2 && (type === 'reading-anchor' || type === 'reading-arm' || type === 'reading-flush')) { handleReadingControl(type, content); return; }
     if (content && content.protocol === 2 && (type === "open" || type === "setValue")) { void applyDocument(type,content); return; }
