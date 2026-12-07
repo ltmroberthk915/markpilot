@@ -1,3 +1,9 @@
+# MarkPilot for DSH 2.1.17
+
+在表格边缘拖动手柄即可移动整行或整列。跨格拖选保留字符选区，表格保持渲染。单元格中有多个公式时，可点击当前公式预览中的符号定位到相应的 TeX 源码。
+
+安装或更新可下载 [2.1.17 插件包](https://github.com/ltmroberthk915/markpilot/releases/download/dsh-markdown-editor-typora-v2.1.17/dsh-markdown-editor-typora-2.1.17.tgz)。
+
 # MarkPilot for DSH 2.1.16
 
 在「更多 → 编辑器设置 → 主题与字体 → 内置配色」选择 Textus 系列，可使用五套主题的十种明暗外观。纸张采用衬线字体，棱镜在工具栏和大纲显示渐变。

@@ -8,7 +8,7 @@ async function startWorker() {
   if(worker?.failed)await worker.exited;
   const lease=await createNativeWorkerLease();
   let child;
-  try {child=spawn(lease.executable,[],{cwd:lease.directory,windowsHide:true,stdio:['pipe','pipe','pipe']});}
+  try {child=spawn(lease.executable,['--fast-json'],{cwd:lease.directory,windowsHide:true,stdio:['pipe','pipe','pipe']});}
   catch(error){await lease.cleanup().catch(cleanupError=>{error.workerLeaseCleanupError=String(cleanupError);});throw error;}
   let buffer='',failure=null,current=null,tail=Promise.resolve(),exitResolve,hasExited=false,expectedEOF=false;
   const exited=new Promise(resolve=>{exitResolve=resolve;});
