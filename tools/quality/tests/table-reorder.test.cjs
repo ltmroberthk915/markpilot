@@ -108,9 +108,12 @@ async function gesture({reduced=false, clipBottom=550, start=true}={}) {
   function cell(row,col,table,top=row*40) {
     const el=node();el.id={row,col,table};el.cellIndex=0;
     el.getBoundingClientRect=()=>({top,bottom:top+40,height:40,left:100,right:240,width:140});
-    el.closest=()=>el;
+    const tr={cells:[el]};
+    el.hasAttribute=name=>name==='data-mp-from';
+    el.closest=selector=>selector==='tr'?tr:
+      selector==='table'||selector==='table.mp-row'||selector.startsWith('table.mp-row [data-mp-row]')?el:null;
     const columns=Array.from({length:3},(_,i)=>({getBoundingClientRect:()=>({top,bottom:top+40,height:40,left:100+i*45,right:145+i*45,width:45})}));
-    el.querySelector=s=>s==='tr'?{cells:[el]}:s==='[data-mp-from]'?el:null;
+    el.querySelector=s=>s==='tr'?tr:s==='[data-mp-from]'?el:null;
     el.querySelectorAll=s=>s==='colgroup > col'?columns:[];
     wraps.push({getBoundingClientRect:el.getBoundingClientRect,querySelector:()=>el,scrollLeft:0});
     nodes.push(el);return el;
@@ -120,12 +123,18 @@ async function gesture({reduced=false, clipBottom=550, start=true}={}) {
   const commits=[];
   const v={dom:{ownerDocument:doc},contentDOM:{contains:x=>nodes.includes(x),querySelectorAll:()=>wraps},
     scrollDOM:{scrollTop:0,getBoundingClientRect:()=>({left:60,right:700,top:20,bottom:clipBottom})}};
+  doc.elementFromPoint=(x,y)=>nodes.find(cell=>{
+    const r=cell.getBoundingClientRect();
+    return x>=r.left && x<r.right && y>=r.top && y<r.bottom;
+  }) || v.contentDOM;
   const api=attachTableGrips(v,{resolve:x=>x.id,begin:x=>x,valid:()=>ok,commit:(ticket,start,axis,to)=>commits.push([axis,to])});
   const layer=doc.body.children[0], button=layer.children[0];
   doc.fire('pointermove',from,150,135);
   const x=83,y=125;
   if (start) layer.fire('pointerdown',button,x,y);
   return {
+    moveAt:(x,y)=>doc.fire('pointermove',doc.elementFromPoint(x,y),x,y),
+    updatePreview:rect=>api.updatePreview(rect && {getBoundingClientRect:()=>rect}),
     release:(dest=268)=>doc.fire('pointerup',layer,83,dest),
     preview(){
       doc.fire('pointermove',layer,83,268);frame();
@@ -191,5 +200,38 @@ test('ordinary pointer coordinates remain available to the cell after hover',asy
     g.ordinaryClick();
     assert.deepEqual(g.commits,[]);
     assert.equal(g.activeCopies(),0);
+  } finally {g.destroy();}
+});
+
+test('row grip activates from the exterior rail without entering a cell first', async()=>{
+  const g=await gesture({start:false});
+  try {
+    // First cell is [100, 240) x [120, 160); only the margin is hit here.
+    g.moveAt(65,140);
+    assert.equal(g.rowButton.hidden,true);
+    g.moveAt(88,140);
+    assert.equal(g.rowButton.hidden,false);
+    assert.equal(g.rowButton.style.pointerEvents,'auto');
+    g.moveAt(100,140);
+    assert.equal(g.rowButton.hidden,false);
+    g.moveAt(65,140);
+    assert.equal(g.rowButton.hidden,true);
+  } finally {g.destroy();}
+});
+
+test('the formula preview clips only its overlap with the row grip and restores it on dismissal', async()=>{
+  const g=await gesture({start:false});
+  try {
+    const grip=g.rowButton;
+    const x=parseFloat(grip.style.left), y=parseFloat(grip.style.top);
+    const original=grip.style.clipPath;
+    g.updatePreview({left:x+11,top:y+5,right:x+28,bottom:y+18});
+    // The outer path retains the 20px button. Only x=11..20, y=5..18 is removed.
+    assert.equal(grip.style.clipPath,'path(evenodd, "M0 0H20V20H0Z M11 5H20V18H11Z")');
+    assert.equal(grip.hidden,false);
+    assert.equal(grip.style.pointerEvents,'auto');
+    g.updatePreview(null);
+    assert.equal(grip.style.clipPath,original);
+    assert.equal(grip.hidden,false);
   } finally {g.destroy();}
 });

@@ -82,3 +82,27 @@ test('copying a visual break restores its spelling and the full intersecting mat
   assert.equal(run({},range(9,12)).text,'$abc$<br>z');
 });
 
+test('cell pointer endpoints retain source offsets through text, padding and math', async () => {
+  const [, codec] = await modules;
+  const raw = '  **Q**a\\|b$z$   ', from = 100;
+  const run = {dataset:{mpTextFrom:5}};
+  const node = {nodeType:3, length:3, parentElement:{closest:()=>run}};
+  let caret = 0, textHits = 0;
+  const cell = {dataset:{mpFrom:from,mpTo:from+raw.length},contains:n=>n===node,
+    ownerDocument:{caretRangeFromPoint(){textHits++;return {startContainer:node,startOffset:caret};}}};
+  cell.closest = selector=>selector==='.mp-row [data-mp-from]' ? cell : null;
+  const formula = {closest:selector=>selector==='.mp-cm6-math' ? formula : cell};
+  const owner = {contentDOM:{contains:n=>n===cell},state:{doc:{},sliceDoc:()=>raw}};
+  const bindings = {...codec,tablePointerMappings:new WeakMap(),renderedCellPointerTarget:()=>'**Q**a|b$z'.length};
+  const position = Function(...Object.keys(bindings),declaration('tablePointerPosition')+';return tablePointerPosition;')(...Object.values(bindings));
+  const detail = {};
+  const hit = target=>[position(owner,{clientX:15,clientY:15},target,detail),detail.interior];
+  assert.deepEqual(hit(cell),[from+raw.indexOf('a'),false]);
+  caret=2;
+  assert.deepEqual(hit(cell),[from+raw.indexOf('b'),true]);
+  caret=3;
+  assert.deepEqual(hit(cell),[from+raw.indexOf('$'),false]);
+  assert.deepEqual(hit(formula),[from+raw.lastIndexOf('$'),true]);
+  assert.equal(textHits,3);
+});
+

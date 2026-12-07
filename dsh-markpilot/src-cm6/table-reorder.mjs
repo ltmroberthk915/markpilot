@@ -70,8 +70,32 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
   marker.style.cssText = 'position:absolute;pointer-events:none;background:Highlight;z-index:3';
   marker.hidden = true; layer.append(marker); doc.body.append(layer);
   const reduced = win.matchMedia?.('(prefers-reduced-motion: reduce)');
+  const buttonBoxes = new Map();
+  let preview = null;
+  // The editor's scroll container has its own stacking context. Leave the
+  // preview in that scroll space and cut its footprint out of the two grips.
+  // CSS clips hit-testing as well as paint, including on translucent cards.
+  function updatePreview(card) {
+    preview = card;
+    if (!hovered || drag) return;
+    const rect = card?.getBoundingClientRect();
+    for (const [button,box] of buttonBoxes) {
+      let clipPath = '';
+      if (rect) {
+        const l = Math.max(0,rect.left-box.left), r = Math.min(20,rect.right-box.left);
+        const t = Math.max(0,rect.top-box.top), b = Math.min(box.height,rect.bottom-box.top);
+        if (l < r && t < b) {
+          clipPath = `path(evenodd, "M0 0H20V${box.height}H0Z M${l} ${t}H${r}V${b}H${l}Z")`;
+        }
+      }
+      if (box.clipPath !== clipPath) {
+        button.style.clipPath = clipPath;
+        box.clipPath = clipPath;
+      }
+    }
+  }
   let protectedGrip = null;
-  const hide = () => { row.hidden = col.hidden = true; hovered = protectedGrip = null; };
+  const hide = () => { row.hidden = col.hidden = true; hovered = protectedGrip = null; buttonBoxes.clear(); };
   function clip() {
     const s=view.scrollDOM.getBoundingClientRect();
     return {left:Math.max(0,s.left),top:Math.max(0,s.top),right:Math.min(win.innerWidth,s.right),
@@ -81,6 +105,22 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
     if (hovered?.isConnected && hovered.contains(el)) return hovered;
     const cell = el?.closest?.('table.mp-row [data-mp-row][data-mp-col][data-mp-from]');
     return cell && view.contentDOM.contains(cell) ? cell : overlayCell?.(el, hovered);
+  }
+  // The left margin belongs to CodeMirror, outside the row's scroll wrapper.
+  // Probe one point across the border at the same height, including on a cold
+  // approach. Never enumerate mounted rows or extend a hit target over text.
+  const rowRailWidth = 24;
+  function cellAtPointer(el,x,y) {
+    const direct = cellAt(el);
+    if (direct) return direct;
+    if (el !== view.contentDOM && el !== view.scrollDOM && el !== view.dom &&
+        !el?.matches?.('.mp-table-wrap,table.mp-row,table.mp-row > tbody,table.mp-row tr')) return null;
+    const neighbor = cellAt(doc.elementFromPoint(x+rowRailWidth,y));
+    if (!neighbor) return null;
+    const first = neighbor.closest('tr')?.cells[0];
+    if (!first || !first.hasAttribute('data-mp-from')) return null;
+    const edge = first.getBoundingClientRect();
+    return x >= edge.left-rowRailWidth && x <= edge.left+1 && y >= edge.top && y < edge.bottom ? first : null;
   }
   function show(cell,pointerX,pointerY) {
     if (protectedGrip) {
@@ -111,13 +151,16 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
         if (top+height > Math.min(area.bottom,box.bottom)) return;
       }
       button.style.left = left+'px'; button.style.top = top+'px';
-      const underPointer = pointerX >= left && pointerX <= left+20 && pointerY >= top && pointerY <= top+height;
+      buttonBoxes.set(button,{left,top,height});
+      const underPointer = pointerX >= left && pointerX < left+20 && pointerY >= top && pointerY < top+height &&
+        (button !== row || pointerX > table.left+1);
       button.style.pointerEvents = underPointer ? 'none' : 'auto';
       if (underPointer) protectedGrip = {button,left,top,height};
       button.hidden = false;
     };
-    if (hit.row >= 2) place(row,table.left-16,box.top+box.height/2-10,20);
+    if (hit.row >= 2) place(row,table.left-20,box.top+box.height/2-10,20);
     place(col,box.left+box.width/2-10,box.top-5,12);
+    updatePreview(preview);
   }
   function finish() {
     if (raf) win.cancelAnimationFrame(raf);
@@ -360,7 +403,11 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
       drag.moved ||= Math.hypot(drag.x-drag.originX,drag.y-drag.originY)>=4;
       if (!drag.moved) return;
       if (!raf) raf=win.requestAnimationFrame(update);
-    } else if (!e.buttons && e.pointerType!=='touch' && !layer.contains(e.target)) show(cellAt(e.target),e.clientX,e.clientY);
+    } else if (e.buttons && hovered) {
+      hide();
+    } else if (!e.buttons && e.pointerType!=='touch' && !layer.contains(e.target)) {
+      show(cellAtPointer(e.target,e.clientX,e.clientY),e.clientX,e.clientY);
+    }
   },opts);
   doc.addEventListener('pointerup',e => {
     const d=drag;
@@ -387,5 +434,5 @@ export function attachTableGrips(view, { resolve, overlayCell, begin, valid, com
   },{...opts,capture:true,passive:true});
   doc.addEventListener('wheel',() => {if(drag) finish();},{...opts,capture:true,passive:true});
   win.addEventListener('blur',finish,opts); win.addEventListener('resize',finish,opts);
-  return { destroy() { finish(); abort.abort(); layer.remove(); } };
+  return {updatePreview, destroy() { finish(); abort.abort(); layer.remove(); }};
 }

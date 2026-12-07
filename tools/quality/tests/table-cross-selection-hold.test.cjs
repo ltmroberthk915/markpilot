@@ -39,6 +39,7 @@ const scope = {
   EditorView: { mouseSelectionStyle: { of: fn => fn } }, window: null,
 };
 const api = Function('scope', 'with(scope){' + fnCode('sourceTableBlockRange') + '\n' +
+  declCode('renderedTableSelection') + '\n' +
   declCode('tableSourceRangeField') + '\n' +
   declCode('tablePointerFreezeField') + '\n' +
   declCode('tableFreezeToken') + '\n' +
@@ -46,7 +47,7 @@ const api = Function('scope', 'with(scope){' + fnCode('sourceTableBlockRange') +
   fnCode('blockHasSelectedText') + '\n' +
   declCode('tablePointerFreezeStyle') + '\n' +
   declCode('tablePointerFreezeLifecycle') + '\n' +
-  'return {sourceTableBlockRange, tableSourceRangeField, tablePointerFreezeField, tableEffectiveSource, blockHasSelectedText, tablePointerFreezeStyle, tablePointerFreezeLifecycle};}')(scope);
+  'return {sourceTableBlockRange, renderedTableSelection, tableSourceRangeField, tablePointerFreezeField, tableEffectiveSource, blockHasSelectedText, tablePointerFreezeStyle, tablePointerFreezeLifecycle};}')(scope);
 F.src = api.tableSourceRangeField; F.freeze = api.tablePointerFreezeField;
 const desiredCfg = api.tableSourceRangeField, freezeCfg = api.tablePointerFreezeField;
 
@@ -55,7 +56,7 @@ function tablesOne() {
     rows: [{ from: 1011, to: 1020 }, { from: 1021, to: 1030 }, { from: 1031, to: 1040 }, { from: 1041, to: 1080 }] }];
 }
 function stateOf({ from, to, ranges, active = null, tableSel = null, imeTail = null, desired = null,
-  frozen = null, readOnly = false, tables = tablesOne() }) {
+  frozen = null, rendered = false, readOnly = false, tables = tablesOne() }) {
   return {
     readOnly, selection: { main: { from, to }, ranges: ranges || [{ from, to }] },
     field(field, required) {
@@ -66,6 +67,7 @@ function stateOf({ from, to, ranges, active = null, tableSel = null, imeTail = n
       if (field === F.imeTail) return imeTail;
       if (field === F.src) return desired;
       if (field === F.freeze) return frozen;
+      if (field === api.renderedTableSelection) return rendered;
       return null;
     },
   };
@@ -76,6 +78,20 @@ function pointerTx(start, next) {
 function freezeTx(start, next, value) {
   return { docChanged: false, selection: null, startState: start, state: next, effects: [effect.of(value)] };
 }
+
+test('releasing a cross-cell pointer range keeps widgets and the exact Markdown endpoints', () => {
+  const coords = {from:1032,to:1054};
+  const frozen = {token:8,range:null,cellDrag:true};
+  const down = stateOf({...coords,frozen});
+  const up = stateOf({...coords,rendered:true});
+  const move = {...pointerTx(down,down),newSelection:down.selection};
+  assert.equal(api.renderedTableSelection.update(false,move),true);
+  const release = {...freezeTx(down,up,null),newSelection:up.selection};
+  assert.equal(api.renderedTableSelection.update(true,release),true);
+  assert.equal(desiredCfg.update(null,release),null);
+  assert.deepEqual(up.selection.main,coords);
+  assert.equal(api.renderedTableSelection.update(true,{...release,docChanged:true}),false);
+});
 
 /* ── R1：反向拖入末行的 selection 序列（与真实副本同形状） ─────────────── */
 const SEQ = [{ from: 1080, to: 1090 }, { from: 1081, to: 1090 }, { from: 1080, to: 1090 }, { from: 1031, to: 1090 }];

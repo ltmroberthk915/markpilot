@@ -91,9 +91,9 @@ const snapCore = source.includes(CORE_FN)
   : null;
 /** 用与指定 bundle 同一 exactFloatingClicks 实例编译真实过滤器（旁路豁免才可见）。 */
 function compileFilterFor() {
-  return new Function('EditorState', 'EditorSelection', 'Transaction', 'mathSpansField', 'mathSnapRange',
+  return new Function('EditorState', 'EditorSelection', 'Transaction', 'mathSpansField', 'mathSnapRange', 'renderedTableSelection',
     extractStmt(source, FILTER) + '\n;return mathPointerSelectionSnap;')(
-    stubs.EditorState, EditorSelection, stubs.Transaction, mathSpansField, snapCore);
+    stubs.EditorState, EditorSelection, stubs.Transaction, mathSpansField, snapCore, {});
 }
 function compileFloat(blockText) {
   const fn = new Function('EditorView', 'EditorSelection', 'viewportIntent', 'regionIndexField', 'floatSourcePosition', 'pointerSourcePosition',
@@ -275,7 +275,7 @@ test('共享核心与真实过滤器逐例一致，且元数据（goalColumn/bid
     const before = EditorSelection.create([prevRange], 0);
     owner.state.selection = before;
     const out = compileFilterFor()({ docChanged: false, annotation: () => 'select', isUserEvent: type => type === 'select',
-      selection: sel, state: owner.state, startState: { selection: before } });
+      selection: sel, state: owner.state, startState: { selection: before, field: () => false } });
     const applied = Array.isArray(out) ? out[1].selection : sel;
     const core = snapCore(owner.state.field(mathSpansField).spans, range, before.main);
     const expected = EditorSelection.create([core || range], 0);
