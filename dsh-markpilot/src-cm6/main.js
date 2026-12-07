@@ -10438,15 +10438,17 @@ const commands = createCommandContext({
 /* 【CM Live】共享文档客户端：transport 由宿主注入（桌面壳=preload IPC，DSH 插件=自有路由）。
    远端事务 addToHistory:false + Transaction.remote —— 不进本地撤销；observe 用同一注解跳过
    自己 apply 的增量，避免回声。对外仅 mpEngine.liveDocument（bind/unbind/flush/status/refresh）。 */
+const liveGroup = Annotation.define();
 const liveClient = createLiveDocument({
   getView: () => view,
   composing: () => cellComposing || !!view?.composing,
-  apply: (changes) => dispatchExternalCellChange({
+  apply: (changes, groupId, ownsHistory) => dispatchExternalCellChange({
     changes,
     // liveRemoteAccepted：权威已入账的可信远端回放标记（图片删除守卫据此放行，见 image-removal.js）；
     // marksForChanges：把远端插入/删除的落点记入 history-guard 台账（撤销保护用）。
-    effects: liveHistoryGuard.marksForChanges(changes),
-    annotations: [Transaction.addToHistory.of(false), Transaction.remote.of(true), liveRemoteAccepted.of(true)],
+    effects: ownsHistory ? [] : liveHistoryGuard.marksForChanges(changes),
+    annotations: [ownsHistory ? isolateHistory.of('full') : Transaction.addToHistory.of(false),
+      Transaction.remote.of(true), liveRemoteAccepted.of(true), liveGroup.of(groupId || null)],
     scrollIntoView: false,
   }),
 });
@@ -11733,7 +11735,8 @@ function boot(content) {
           // desktop and legacy host keep lightweight dirty notifications.
           if (u.docChanged || u.selectionSet) {
             if (u.docChanged && !suppressChange) {
-              const mirrored=window.__dshBridge?.publishUpdate?.(u,beforeSession,cellComposing||!!view?.composing)===true;
+              const mirrored=window.__dshBridge?.publishUpdate?.(u,beforeSession,cellComposing||!!view?.composing,
+                u.transactions.find(tr => tr.annotation(liveGroup))?.annotation(liveGroup) || null)===true;
               if(!mirrored){
                 if (view && view.composing) { composingDirty = true; }
                 else post("change", { len: u.state.doc.length, ...window.mpEngine?.documentSession() });

@@ -1,3 +1,13 @@
+# MarkPilot for DSH 2.1.18
+
+选中笔记里的段落或公式，点「修改此处」，写下要求后按 Enter 或点「生成建议」。Shift+Enter 可以换行。提交后输入框自动收起，可以继续写笔记。
+
+建议显示在正文对应位置。公式按整块对照原式与建议式，每项都可以单独采纳或拒绝。Ctrl+S 保存自己输入和已经采纳的内容，待审建议单独保留，重开文档后可以接着审。
+
+需要让修改直接进入编辑器时，在设置的「修改如何进入正文」中选择「直接应用到编辑器」。
+
+[下载 2.1.18 插件包](https://github.com/ltmroberthk915/markpilot/releases/download/dsh-markdown-editor-typora-v2.1.18/dsh-markdown-editor-typora-2.1.18.tgz)
+
 # MarkPilot for DSH 2.1.17
 
 在表格边缘拖动手柄即可移动整行或整列。跨格拖选保留字符选区，表格保持渲染。单元格中有多个公式时，可点击当前公式预览中的符号定位到相应的 TeX 源码。

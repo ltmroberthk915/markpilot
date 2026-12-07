@@ -114,7 +114,7 @@ export function createLiveDocument({getView, composing, apply}) {
     } else s.pending.push({seq:++s.seq, delta:u.changes, sent:false});
     schedule(s);
   }
-  function remote(s,delta) {
+  function remote(s,delta,update) {
     let effect = delta;
     for (const p of s.pending) {
       if (ambiguous(p.delta,effect)) throw conflict('另一窗口同时修改了同一段内容。已保留当前草稿，请另存为或重新载入。');
@@ -128,7 +128,7 @@ export function createLiveDocument({getView, composing, apply}) {
       // 绝不能当成已应用——在这里 halt 保草稿，也不把版本确认给 authority。
       const before = getView().state.doc;
       const expected = effect.apply(before);
-      apply(effect);
+      apply(effect, update?.groupId, !!update && s.transport.ownsHistory?.(update,s.client) === true);
       if (!getView().state.doc.eq(expected))
         throw conflict('共享修改被本窗口的图片删除保护等策略拦下，未能应用；已保留当前草稿。');
     }
@@ -144,7 +144,7 @@ export function createLiveDocument({getView, composing, apply}) {
         if (!head?.sent || head.seq !== u.seq || JSON.stringify(parts(head.delta)) !== JSON.stringify(parts(accepted)))
           throw conflict('收到不匹配的共享编辑回执，已保留当前草稿。');
         s.pending.shift();
-      } else remote(s,accepted);
+      } else remote(s,accepted,u);
       s.length=accepted.newLength; s.version=u.version;
     }
     if (s.version !== r.version) throw conflict('共享编辑记录不完整，已保留当前草稿。');

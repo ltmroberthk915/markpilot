@@ -1822,11 +1822,35 @@ export function createDocumentsService(deps) {
   // The public documents.applyEdits payload never passes it, so batch input
   // keeps its LF-only contract; a CRLF line edit is planned internally and an
   // undo re-inserts the exact removed bytes through this internal option.
+  async function readReviewBuffer(path) {
+    const a = await authority({ path });
+    if (a.error || a.source !== 'buffer' || !a.room?.members || a.writable === false || a.conflict || a.orphanDraft || a.mirrorDraft || a.draftStale || a.draftUnknown || a.unsavedElsewhere)
+      throw coded('MP_REVIEW_BUFFER', '请在可编辑的原文档中审阅建议');
+    return { canonical: a.canonical, text: a.text, revision: a.revisionId };
+  }
+
+  async function applyReviewBuffer(path, revision, edits, signal, editorClient) {
+    function check() {
+      if (signal?.aborted) throw coded('MP_EDIT_CANCELLED', '已停止修改');
+    }
+    check();
+    // Live actor identifiers are limited to 32 characters. Retain 104 bits
+    // of the originating room member UUID so other editors keep remote history.
+    const approvedActor = typeof editorClient === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(editorClient)
+      ? 'mp-ok-' + editorClient.replace(/-/g, '').slice(0, 26)
+      : 'editor-approved';
+    const result = await applyEdits({ path, baseRevisionId: revision, edits }, undefined, undefined, { liveOnly: true, approvedActor, check });
+    if (!result.ok) throw coded(result.error?.code || 'MP_REVIEW_CHANGED', result.error?.message || '原文已变化');
+    return result.value;
+  }
+
   async function applyEdits(payload, invocation, policy, options = {}) {
     let a;
     try { a = await authority(payload, invocation); }
     catch (error) { return fail(error, null); }
     if (a.error) return a.error;
+    if (options.liveOnly && (a.source !== 'buffer' || !a.room?.members || a.writable === false))
+      return fail(coded('MP_REVIEW_BUFFER', '原文档已关闭，建议仍保留'), a);
     if (a.mirrorDraft || a.draftStale || a.draftUnknown)
       return fail(coded('MP_DOC_MIRROR_READONLY', 'an unsaved draft mirror exists for this document; the mirror is read-only and cannot be a write baseline', {
         source: a.source, draftStale: a.draftStale === true, draftUnknown: a.draftUnknown === true,
@@ -1846,7 +1870,7 @@ export function createDocumentsService(deps) {
     const isLine = payload?.fromLine !== undefined || payload?.toLine !== undefined;
     const isInsert = payload?.position !== undefined;
     const groupId = options.groupId || randomUUID();
-    const groupKind = isInsert ? 'insert' : isLine ? 'line-edit' : isBlock ? 'block-edit' : 'edit';
+    const groupKind = options.approvedActor ? 'editor-approved' : isInsert ? 'insert' : isLine ? 'line-edit' : isBlock ? 'block-edit' : 'edit';
     const groupMetadata = (auditChanges) => ({ groupId, kind: groupKind, baseRevision: a.revisionId, changes: auditChanges });
     const groupStateFromAppend = async (result, resultRevision, auditChanges) => {
       // A provider that records the group in the append transaction proves it
@@ -1974,7 +1998,7 @@ export function createDocumentsService(deps) {
           result = await (enqueue || ((_key, action) => action()))(a.canonical, () => {
             options.check?.();
             return live.append(a.canonical, {
-              epoch: a.room.epoch, baseVersion: a.room.version, baseText: a.text, changes, actor: 'agent', groupId,
+              epoch: a.room.epoch, baseVersion: a.room.version, baseText: a.text, changes, actor: options.approvedActor || 'agent', groupId,
               group: groupMetadata(auditChanges),
               ...memberGuard,
               ...(clearResolved ? { clearResolved: true } : {}),
@@ -2857,7 +2881,7 @@ export function createDocumentsService(deps) {
     read, applyEdits, state, recover, discardRecovery, undoGroup, undoGroups, merge3,
     reviewGroup, reviewGroups, conflictOpen, conflictResolve, conflictCancel,
     draftMirror, draftRead, draftClear,
-    captureSelection, readSelection, editSelection,
+    readReviewBuffer, applyReviewBuffer, captureSelection, readSelection, editSelection,
   };
 }
 

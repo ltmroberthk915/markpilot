@@ -1,0 +1,39 @@
+.mp-proposal-card, .mp-proposal-locate {
+  position: fixed;
+  z-index: 108;
+  box-sizing: border-box;
+  color: var(--mp-fg, CanvasText);
+  background: var(--mp-bg, Canvas);
+  border: 1px solid var(--mp-border, GrayText);
+  border-radius: 7px;
+  box-shadow: 0 2px 8px #0002;
+  font: 13px/1.45 system-ui, sans-serif;
+}
+.mp-proposal-card {
+  max-height: min(44vh, 360px);
+  display: flex;
+  flex-direction: column;
+  padding: 7px 10px;
+  gap: 5px;
+  color-scheme: inherit;
+}
+.mp-proposal-card[hidden], .mp-proposal-locate[hidden] { display: none; }
+.mp-proposal-card header, .mp-proposal-card footer { display: flex; align-items: center; gap: 6px; }
+.mp-proposal-card header strong { flex: 1; }
+.mp-proposal-card footer { justify-content: flex-end; }
+.mp-proposal-card button, .mp-proposal-locate {
+  cursor: pointer; font: inherit; color: inherit; padding: 2px 8px;
+  border-radius: 5px; border: 1px solid var(--mp-border, GrayText); background: var(--mp-bg, Canvas);
+}
+.mp-proposal-card button:focus-visible, .mp-proposal-locate:focus-visible { outline: 2px solid var(--mp-link, Highlight); }
+.mp-proposal-card button:disabled { opacity: .5; cursor: default; }
+.mp-proposal-card .mp-proposal-accept { color: var(--mp-link, LinkText); }
+.mp-proposal-count, .mp-proposal-versions small { font-size: 11px; }
+.mp-proposal-versions { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.mp-proposal-original, .mp-proposal-new { padding: 3px 8px; border-inline-start: 3px solid; margin-bottom: 3px; }
+.mp-proposal-original { border-color: #b78176; background: color-mix(in srgb,#b78176 8%, transparent); }
+.mp-proposal-new { border-color: #419570; background: color-mix(in srgb,#419570 9%, transparent); }
+.mp-proposal-text { overflow-wrap: anywhere; white-space: pre-wrap; }
+.mp-proposal-math .katex-display { margin: .25em 0; overflow-x: auto; overflow-y: hidden; }
+.mp-proposal-notice { font-size: 12px; color: var(--mp-fg, CanvasText); }
+.mp-proposal-locate { right: 12px; bottom: 30px; padding: 4px 10px; }

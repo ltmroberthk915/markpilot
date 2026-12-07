@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEditIsolation } from '../lib/edit-isolation.js';
 
-test('an edit without a model tool call leaves a plugin notice before the parent opens its first step', async () => {
+test('an empty model reply leaves a plugin notice before the parent opens its first step', async () => {
   const events = [];
   const services = {
     llm: { async *stream() { yield { type: 'finish', reason: { kind: 'stop' } }; } },
@@ -10,7 +10,7 @@ test('an edit without a model tool call leaves a plugin notice before the parent
   };
   const edit = createEditIsolation({
     ctx: { get: name => services[name] },
-    documents: { captureSelection: async () => ({ ok: true, value: { selectionId: 'selection-a' } }) },
+    documents: { readReviewBuffer: async () => ({text:'x', revision:'r'}), captureSelection: async () => ({ ok: true, value: { selectionId: 'selection-a',originRevision:'r' } }) },
   });
   const agent = { id: 'chat', session: { append: (...event) => events.push(event) } };
   const held = await edit.prepare({ sessionId: agent.id, path: '/project/a.md', intent: '修改选区' });
@@ -24,11 +24,64 @@ test('an edit without a model tool call leaves a plugin notice before the parent
     messages: [marker], modelSelection: { provider: 'offline', model: 'test' } },
     async () => ({ kind: 'enter', messages: [marker] }));
   assert.deepEqual(next.messages, []);
-  assert.equal(edit.status({ nonce }).value.error.code, 'MP_EDIT_NO_TOOL_CALL');
+  assert.equal(edit.status({ nonce }).value.error.code, 'MP_EDIT_FORMAT');
   assert.deepEqual(events.map(([type]) => type), ['user/message', 'user/message']);
   const [, receipt, surface] = events[1];
   assert.equal(receipt.source.kind, 'markpilot-edit-result');
   assert.equal(receipt.source.form, 'notice');
-  assert.match(receipt.content[0].text, /模型没有调用 editSelection/);
+  assert.match(receipt.content[0].text, /模型没有返回可审阅的修改建议/);
   assert.deepEqual(surface, { surfaceOp: 'append' });
+});
+
+test('an editor submission requests only text and never dispatches a model tool', async () => {
+  const selected = 'original $x$';
+  const intent = 'revise the selected symbol';
+  const ranges = [{ from: 0, to: selected.length, text: selected }];
+  const path = '/project/note.md';
+  for (const attemptedTool of [false, true]) {
+    const requests = [];
+    const staged = [];
+    const edit = createEditIsolation({
+      ctx: { get(name) {
+        assert.equal(name, 'llm');
+        return { async *stream(request) {
+          requests.push(request);
+          if (attemptedTool) yield { type: 'block-end', block: { type: 'tool-call', name: 'edit' } };
+          yield { type: 'text-delta', text: JSON.stringify({ replacements: ['changed $y$'] }) };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        } };
+      } },
+      documents: {
+        captureSelection: async () => ({ ok: true, value: { selectionId: 'selection-a', originRevision: 'r' } }),
+        readReviewBuffer: async () => ({ text: selected, revision: 'r' }),
+      },
+      proposals: { stage: async (proposal) => {
+        staged.push(proposal);
+        return { ok: true, value: { items: [{ id: proposal.requestId + ':0' }] } };
+      } },
+    });
+    const agent = { id: 'chat', session: { append() {} } };
+    const prepared = await edit.prepare({ sessionId: agent.id, path, intent, ranges });
+    const { nonce, marker, selectionId } = prepared.value;
+    await edit.arm({ nonce, text: 'selection ' + selectionId });
+    const message = { id: 'marker', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: marker.trimEnd() }] };
+    const next = await edit.preStep({
+      agent, messages: [message], step: 1, modelSelection: { provider: 'offline', model: 'test' },
+    }, async () => ({ kind: 'enter', messages: [message] }));
+    assert.deepEqual(next.messages, []);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].tools, []);
+    assert.deepEqual(JSON.parse(requests[0].messages[0].content[0].text).selectedMarkdown, [selected]);
+    const outcome = edit.status({ nonce }).value;
+    if (attemptedTool) {
+      assert.equal(outcome.error.code, 'MP_EDIT_FORMAT');
+      assert.equal(staged.length, 0);
+    } else {
+      assert.equal(outcome.status, 'done');
+      assert.equal(staged.length, 1);
+      assert.equal(staged[0].direct, false);
+      assert.deepEqual(staged[0].ranges, [{ ...ranges[0], replacement: 'changed $y$' }]);
+    }
+  }
 });
