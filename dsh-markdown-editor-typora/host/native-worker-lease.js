@@ -80,9 +80,57 @@ async function startHandshake() {
   return {child,readLine,write,finish,kill};
 }
 
-async function createNativeWorkerLease({name='file-worker.exe'}={}) {
-  if(!['file-worker.exe','pdf-worker-guard.exe'].includes(name))throw Error('Unknown native worker');
+let directoryQualifier;
+let policyMatch;
+const nativePolicyHash='0534a5a275cb20f4960feb2554d5b1ac6b383999a5fb60e3789df6ddd702411b';
+function setWorkerDirectoryQualifier(qualify) {
+  if (typeof qualify === 'function') directoryQualifier = qualify;
+}
+const unavailable = Symbol('directory qualification unavailable');
+
+async function beginQualification(allowNative) {
+  if (allowNative && directoryQualifier) {
+    // A change to the managed ACL rules requires a corresponding native review.
+    policyMatch ??= fs.readFile(path.join(__dirname,'native-worker-path.ps1'),'utf8')
+      .then(script=>digest(script.replace(/\r\n/g,'\n'))===nativePolicyHash,()=>false);
+  }
+  if (allowNative && directoryQualifier && await policyMatch) {
+    const qualify = directoryQualifier;
+    const first = await qualify('').catch(() => null);
+    if (first === false) throw workerPathError(Error('No qualified worker directory'));
+    if (first) return {
+      first,
+      async second(dir) {
+        if (!/^MarkPilot-file-[0-9]+-[A-Za-z0-9]{6}$/.test(path.basename(dir))) throw workerPathError();
+        const check = await qualify(dir).catch(() => null);
+        if (check === null) throw unavailable;
+        if (!check) throw workerPathError(Error('Worker directory failed its second qualification'));
+        return check;
+      },
+    };
+  }
   const handshake=await startHandshake();
+  try {
+    return {
+      first:parseReport(await handshake.readLine(),'Q1'),
+      abort:handshake.kill,
+      finish:handshake.finish,
+      async second(dir) {
+        await handshake.write('LEASE\t'+Buffer.from(dir,'utf16le').toString('base64')+'\n');
+        const report=parseReport(await handshake.readLine(),'Q2');
+        if((await handshake.readLine())!=='END')throw Error('Worker handshake footer missing');
+        return report;
+      },
+    };
+  } catch(error) { await handshake.kill().catch(()=>{}); throw error; }
+}
+
+async function createNativeWorkerLease({name='file-worker.exe'}={}) {
+  return createLease(name,true);
+}
+async function createLease(name,allowNative) {
+  if(!['file-worker.exe','pdf-worker-guard.exe'].includes(name))throw Error('Unknown native worker');
+  const qualification=await beginQualification(allowNative);
   let dir=null,createdFile=false;
   async function cleanup() {
     const stat=await fs.lstat(dir).catch(e=>{if(e.code!=='ENOENT')throw e;return null;});
@@ -92,7 +140,7 @@ async function createNativeWorkerLease({name='file-worker.exe'}={}) {
     await fs.rmdir(dir); // Never recursively remove unknown entries.
   }
   try {
-    const first=parseReport(await handshake.readLine(),'Q1');
+    const first=qualification.first;
     const base=await fs.realpath(first.base);
     if(path.resolve(base).toLowerCase()!==path.resolve(first.base).toLowerCase())throw Error('Worker base changed during qualification');
     const prefix=path.join(base,'MarkPilot-file-'+process.pid+'-');
@@ -101,14 +149,12 @@ async function createNativeWorkerLease({name='file-worker.exe'}={}) {
     const file=path.join(dir,name);
     // 原精确顺序：先完成第二段资格与身份/重解析核验，之后才写入辅助程序。
     if((await fs.lstat(dir)).isSymbolicLink()||path.resolve(await fs.realpath(dir)).toLowerCase()!==path.resolve(dir).toLowerCase())throw Error('Worker lease redirected');
-    await handshake.write('LEASE\t'+Buffer.from(dir,'utf16le').toString('base64')+'\n');
-    const second=parseReport(await handshake.readLine(),'Q2');
-    if((await handshake.readLine())!=='END')throw Error('Worker handshake footer missing');
+    const second=await qualification.second(dir);
     if(path.resolve(second.base).toLowerCase()!==path.resolve(first.base).toLowerCase()
       ||path.resolve(second.lease).toLowerCase()!==path.resolve(dir).toLowerCase()
       ||second.sid!==first.sid)throw Error('Worker lease identity changed');
     if((await fs.lstat(dir)).isSymbolicLink()||path.resolve(await fs.realpath(dir)).toLowerCase()!==path.resolve(dir).toLowerCase())throw Error('Worker lease redirected');
-    await handshake.finish();
+    await qualification.finish?.();
     const source=path.join(__dirname,'native',name).replace(/([\\/])app\.asar([\\/])/,'$1app.asar.unpacked$2');
     const [data,stampText]=await Promise.all([fs.readFile(source),fs.readFile(path.join(__dirname,'native',name+'.build.json'),'utf8')]);
     const stamp=JSON.parse(stampText);
@@ -119,9 +165,15 @@ async function createNativeWorkerLease({name='file-worker.exe'}={}) {
     if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||copy.length!==stamp.bytes||digest(copy)!==stamp.sha256)throw Object.assign(Error('文件安全写入辅助副本校验失败'),{code:'MP_FILE_WORKER_INTEGRITY'});
     return {directory:dir,executable:file,sha256:stamp.sha256,qualification:second,cleanup};
   } catch(error) {
-    await handshake.kill().catch(()=>{});
+    await qualification.abort?.().catch(()=>{});
+    if(error===unavailable) {
+      // The native inspector could not classify the second snapshot. Remove
+      // the empty lease and run both classic checks against a new generation.
+      await cleanup();
+      return createLease(name,false);
+    }
     if(dir){try{await cleanup();}catch(cleanupError){error.workerLeaseCleanupError=String(cleanupError);error.workerLease=dir;}}
     throw error;
   }
 }
-module.exports={createNativeWorkerLease};
+module.exports={createNativeWorkerLease,setWorkerDirectoryQualifier};
