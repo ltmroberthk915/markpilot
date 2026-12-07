@@ -18,12 +18,15 @@ export const CELL_PREVIEW_MIN_HEIGHT = 18;
  * A $$…$$ that owns the whole cell content is the cell's single-line display
  * formula (same rule as a whole-line block in the body); a $$…$$ embedded in
  * other text stays inline, exactly like a mid-line one. */
-export function cellMathTarget(text, caret) {
+export function cellMathTarget(text, caret, openPart = undefined) {
   const source = String(text ?? '');
   if (!source.includes('$')) return null;
   const offset = Number(caret);
   if (!Number.isFinite(offset)) return null; // NaN/Infinity：不是光标，宁可不画也不画错
   const head = Math.max(0, Math.min(source.length, Math.round(offset)));
+  if (openPart !== undefined) {
+    return openPart?.kind === 'math' && openPart.from <= head && head <= openPart.to ? openPart : null;
+  }
   let pick = null;
   for (const span of inlineMathSpans(source)) {
     if (head < span.from || head > span.to) continue;
@@ -108,12 +111,8 @@ export function cellPreviewIsCurrent(state, key, card) {
   return !!state && !!key && state.key === key && state.dom === card && !!state.rendered;
 }
 
-/* A card that fits is pure paint: pointer-events stay off so a click anywhere on
- * it still lands on the cell's source (never a focus/caret steal). Only a card
- * that actually has something to scroll becomes interactive — that is the one
- * case where the user must be able to drag its scrollbar to read the rest of a
- * long formula. Computed from the rendered element as well, so a formula whose
- * text overflows horizontally (scrollWidth) also qualifies. */
+/* The background handles native scrollbars on overflow. Formula glyphs have
+ * their own hit area even on a fitting card. */
 export function cellPreviewInteractive(placement, card = null) {
   if (!placement) return false;
   if (placement.scrollX || placement.scrollY) return true;
