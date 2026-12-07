@@ -27,7 +27,8 @@ test('PDF accepts canonical children of an aliased temp root while rejecting sta
   await fsp.writeFile(config,JSON.stringify({...input,token:crypto.randomUUID()}));assert.equal(worker(config).exit,2,'wrong ownership token still rejected');
   await fsp.writeFile(config,JSON.stringify({...input,stageDir:outside}));assert.equal(worker(config).exit,2,'wrong parent still rejected');
 
-  const main=fs.readFileSync(path.join(root,'MarkPilot-CM6/main.js'),'utf8'),begin=main.indexOf('function pdfStage('),end=main.indexOf("handle('doc:info'",begin);
+  // 用同一换行表示提取函数，兼容 Windows 检出时的 CRLF。
+  const main=fs.readFileSync(path.join(root,'MarkPilot-CM6/main.js'),'utf8').replace(/\r\n/g,'\n'),begin=main.indexOf('function pdfStage('),end=main.indexOf("handle('doc:info'",begin);
   assert(begin>=0&&end>begin);const session={id:'pdf-owned',owner:5,dir:stage,tempRoot:temp};
   const context={fs:shortNameFs,path,app,pdfActive:session,failure:(code,message)=>Object.assign(Error(message),{code})};vm.runInNewContext(main.slice(begin,end)+'\nglobalThis.call=pdfStage;',context);
   assert.equal(context.call({sender:{id:5}},stage,'pdf-owned'),session);

@@ -63,6 +63,11 @@ export function reserveImageInsertion(view) {
   return reserveImageRange(view, ranges[0]);
 }
 
+export function reserveImageInsertionAt(view, pos) {
+  if (!Number.isSafeInteger(pos) || pos < 0 || pos > view.state.doc.length) return null;
+  return reserveImageRange(view, { from:pos, to:pos, head:pos });
+}
+
 function reserveImageRange(view, range) {
   if (!range || view.state.readOnly || !view.state.field(imageInsertions, false)) return null;
   const id = {};

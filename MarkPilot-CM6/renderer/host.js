@@ -1170,7 +1170,17 @@ async function toggleTheme() {
 }
 
 /* ── 拖入文件 ── */
-window.addEventListener('dragover', (e) => { e.preventDefault(); });
+window.addEventListener('dragover', e => {
+  if (!e.isTrusted || !Array.from(e.dataTransfer?.types || []).includes('Files')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.dataTransfer.dropEffect = window.mpExtras?.previewImageDrop?.(e) || 'copy';
+}, true);
+window.addEventListener('dragover', e => { e.preventDefault(); });
+const clearFileDrop = () => window.mpExtras?.clearImageDrop?.();
+window.addEventListener('dragleave', e => { if (!e.relatedTarget) clearFileDrop(); }, true);
+window.addEventListener('dragend', clearFileDrop, true);
+window.addEventListener('blur', clearFileDrop);
 /* 【P0-3·2026-10-10 由"人类常用操作普查"查出，会毁数据】原来这条监听挂在**冒泡阶段**：
    `e.preventDefault()` 确实调了，但 **CM6 自己在 `.cm-content` 上的 drop 处理器先跑**，
    已经把被拖文件的内容插进了文档 —— 之后再 preventDefault 也晚了（插入事务已经发生）。
@@ -1183,6 +1193,8 @@ window.addEventListener('drop', async (e) => {
   if (!files || !files.length) return;              // 纯文本拖拽：放行（编辑器内部移动文字依赖它）
   e.preventDefault();
   e.stopPropagation();
+  const batch = Array.from(files);
+  if (window.mpExtras?.receiveImageDrop?.(e, batch)) return;
   if (files.length > 1) {
     showBanner('一次只能拖入一个文档，请分次拖入');
     return;

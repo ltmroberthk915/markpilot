@@ -1935,10 +1935,15 @@ handle('image:pick', async (_e, opts = {}) => {
 });
 // Name allocation and write receipts are serial across all editor windows.
 let imageAssetsQueue = Promise.resolve();
-handle('image:saveToAssets', (_e, opts = {}) => {
+handle('image:saveToAssets', (event, opts = {}) => {
   const result = imageAssetsQueue.then(async () => {
     const delay = process.env.MP_TEST_HOOKS === '1' ? Math.min(5000, Math.max(0, Number(process.env.MP_TEST_IMAGE_DELAY_MS) || 0)) : 0;
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (Object.hasOwn(opts, 'expectedDocumentId')) {
+      const session = sessionOf(event.sender);
+      if (event.sender.isDestroyed() || session.documentId !== opts.expectedDocumentId || session.filePath !== opts.docPath)
+        return { ok:false, code:'MP_IMAGE_DOCUMENT_CHANGED', error:'文档已变化，图片操作已取消' };
+    }
     return imgSaveToAssets(opts);
   });
   imageAssetsQueue = result.catch(() => {});

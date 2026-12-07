@@ -2,9 +2,12 @@
 // container. These are state-level tests, not GUI/clipboard/disk evidence.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { EditorSelection, EditorState, StateEffect, Transaction } from '../../../../dsh-markpilot/node_modules/@codemirror/state/dist/index.js';
+import { EditorSelection, EditorState, StateEffect, Transaction, Text } from '../../../../dsh-markpilot/node_modules/@codemirror/state/dist/index.js';
 import { history, redo, undo, undoDepth, redoDepth } from '../../../../dsh-markpilot/node_modules/@codemirror/commands/dist/index.js';
-import { imageInsertions, cancelImageInsertions, reserveImageInsertion, captureImageDocument } from '../../../../dsh-markpilot/src-cm6/image-insertion.js';
+import { imageInsertions, cancelImageInsertions, reserveImageInsertion, reserveImageInsertionAt, captureImageDocument } from '../../../../dsh-markpilot/src-cm6/image-insertion.js';
+
+import { parser } from '../../../../dsh-markpilot/node_modules/@lezer/markdown/dist/index.js';
+import { inspectDrop, imageDropSurface, imageDropPlacement, droppedImageMarkdown } from '../../../../dsh-markpilot/src-cm6/image-file-drop.js';
 
 function makeView(doc = '', anchor = 0, head = anchor) {
   const view = { state: EditorState.create({ doc, selection: { anchor, head }, extensions: [imageInsertions, history(), EditorState.allowMultipleSelections.of(true)] }), transactions: [] };
@@ -256,4 +259,78 @@ test('replacing the original insertion point cancels a delayed image, while adja
   local.dispatch({changes:{from:8,to:18,insert:'UPDATED'},userEvent:'input.type'});
   assert.equal(pending.commit('I'),false);
   assert.equal(text(local),'outside\nUPDATED\ntail');
+});
+
+test('file drop reserves the CM pointer location and preserves unrelated selected text', () => {
+  const v = makeView('0123456789', 1, 3);
+  const t = reserveImageInsertionAt(v, 7);
+  assert.equal(v.state.selection.main.from, 1);
+  assert.equal(v.state.selection.main.to, 3);
+  v.dispatch({changes:{from:4,insert:'abc'}, userEvent:'input.type'});
+  assert.equal(t.current().from, 10);
+  assert.ok(t.commit('![](a.png)\\n![](b.png)', 'input.drop'));
+  assert.equal(text(v), '0123abc456![](a.png)\\n![](b.png)789');
+  assert.ok(undo(v)); assert.equal(text(v), '0123abc456789');
+  const late=reserveImageInsertionAt(v,7); reset(v);
+  assert.equal(late.commit('wrong document','input.drop'),false);
+  assert.equal(reserveImageInsertionAt(v, -1), null);
+});
+
+test('image drops classify the complete batch before reading any image bytes', () => {
+  const f=(name,type,size=120)=>({name,type,size,slice:(from,to,mime)=>({name,type:mime,size:to-from})});
+  const png=f('1.PNG','image/png'), jpeg=f('二.jpeg',''), md=f('notes.md','text/markdown');
+  assert.equal(inspectDrop([md]), null);
+  assert.deepEqual(inspectDrop([png,jpeg]).images.map(x=>x.type),['image/png','image/jpeg']);
+  assert.ok(inspectDrop([png,md]).error);
+  assert.ok(inspectDrop([f('xyz.png','image/jpeg')]).error);
+  assert.ok(inspectDrop([f('nothing.gif','image/gif',0)]).error);
+  assert.ok(inspectDrop([f('large.gif','image/gif',32*1024*1024+1)]).error);
+  const large=f('large.png','image/png',32*1024*1024);
+  assert.ok(inspectDrop([large,large,png]).error);
+});
+
+test('file-drop geometry never falls back to the old selection or to a readonly surface', () => {
+  const target={closest:()=>null},view={state:{doc:{length:10}},dom:{isConnected:true},
+    contentDOM:{contains:node=>node===target},posAtCoords:({x,y})=>x===55 && y===88 ? 0 : null};
+  const ev={target,clientX:55,clientY:88};
+  assert.equal(imageDropSurface(view,ev),0);
+  assert.equal(imageDropSurface(view,{...ev,clientY:99}),null);
+  assert.equal(imageDropSurface(view,{...ev,target:{}}),null);
+  target.closest=()=>({});assert.equal(imageDropSurface(view,ev),null);
+  target.closest=()=>null;view.state.readOnly=true;assert.equal(imageDropSurface(view,ev),null);
+  view.state.readOnly=false;view.composing=true;assert.equal(imageDropSurface(view,ev),null);
+});
+
+test('external image at a real paragraph gap is a standalone block; text at column zero stays inline', () => {
+  const state = EditorState.create({doc:'Above image\n\nBelow image'});
+  const doc = state.doc, root = parser.parse(doc.toString()).topNode;
+  // CM can return the near edge of the next paragraph even within the gap.
+  const boxes = [{top:10,bottom:26},{top:30,bottom:46},{top:50,bottom:66}];
+  const v={state,coordsAtPos:p=>boxes[doc.lineAt(p).number-1]};
+  const below=doc.line(3).from, blank=doc.line(2).from;
+  for (const p of [below, blank, doc.line(1).to]) {
+    const hit=imageDropPlacement(v,p,38,root);
+    assert.deepEqual(hit,{kind:'paragraph',pos:blank,markerY:38});
+    const md=droppedImageMarkdown(doc,hit.pos,hit.kind,['![](img)'],root);
+    assert.equal(doc.replace(blank,blank,Text.of(md.split('\n'))).toString(),'Above image\n\n![](img)\n\nBelow image');
+  }
+  for (const p of [below,below+3]) {
+    assert.deepEqual(imageDropPlacement(v,p,57,root),{kind:'inline',pos:p});
+    assert.equal(droppedImageMarkdown(doc,p,'inline',['![](img)'],root),'![](img)');
+  }
+});
+test('multiple blanks, document edges, and asynchronous changes preserve actual source separators', () => {
+  const emit=(source,n,images=['![](1)'])=>{
+    const doc=Text.of(source.split('\n')),pos=doc.line(n).from,tree=parser.parse(source).topNode;
+    const md=droppedImageMarkdown(doc,pos,'paragraph',images,tree);
+    return md===null ? null : doc.replace(pos,pos,Text.of(md.split('\n'))).toString();
+  };
+  assert.equal(emit('one\n\n\nthree',2,['A','B']),'one\n\nA\n\nB\n\nthree');
+  assert.equal(emit('one\n\n\nthree',3),'one\n\n![](1)\n\nthree');
+  assert.equal(emit('one\n',2),'one\n\n![](1)');
+  assert.equal(emit('\none',1),'![](1)\n\none');
+  assert.equal(emit('',1),'![](1)');
+  assert.equal(emit('one\nnow typed\nthree',2),null);
+  for(const source of ['- item\n\nnext','> quote\n\nnext','one\n\n    code','# Title\n\ntext','one\n \nthree'])
+    assert.equal(emit(source,2),null);
 });

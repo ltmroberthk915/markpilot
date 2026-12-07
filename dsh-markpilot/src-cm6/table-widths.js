@@ -25,6 +25,7 @@ function liveMembers(group) {
 function members(group) { return liveMembers(group).filter(m => m.source() === group.signature); }
 function inputKey(group) { return JSON.stringify([group.signature,group.generation,group.avail]); }
 function current(group, token) {
+  if (group.members.size < group.rowCount) return false;
   if (document.fonts?.status === "loading") return false;
   const rows = members(group);
   if (group.registry.get(group.key) !== group || group.token !== token || rows.length !== group.rowCount ||

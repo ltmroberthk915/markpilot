@@ -53,6 +53,7 @@ import { createHistoryGuard } from './history-guard.mjs';
 import { editPlan, inlineCodeRanges, rangesTouching } from './edit-plan.js';
 import { installToolbar, wrap as wrapInline, TOOLBAR_ACTIONS } from "./toolbar.js";
 import { installExtras } from "./extras.js";
+import { attachTableGrips, planTableMove } from "./table-reorder.mjs";
 /* 【文章版式·书页/研报】投影层：只写根属性 + 标题行编号装饰；配方唯一来源是 article-recipes.js。
    未选择（plain）时这一组扩展**不产生任何 DOM/CSS 变化**（属性不写、编号不出）。 */
 import { articleEditionField, setArticleEdition, articleEditionExtension, applyArticleEdition, installArticleEditionStyles, interfaceIsDark } from './edition-view.js';
@@ -3509,6 +3510,114 @@ class TableRowWidget extends WidgetType {
     this.tableEl = null;
   }
 }
+// Place after TableRowWidget: the map belongs to this view and can survive
+// virtual DOM reuse. Re-read actual source coordinates at pointerdown and up.
+const tableReorderPlugin = ViewPlugin.define(v => {
+  const region = () => v.state.field(regionIndexField, false);
+  const writable = () => !v.state.readOnly && !cellComposing && !v.composing &&
+    !(cellEdit && cellHasLocalDraft()) && document.documentElement.dataset.mpReading !== "1";
+  function resolve(cell) {
+    const wrap = cell.closest(".mp-table-wrap");
+    if (!wrap || tableRowDOMViews.get(wrap) !== v || !v.contentDOM.contains(cell)) return null;
+    const widget = tableRowDOMOwners.get(wrap);
+    const live = region()?.byId.get(widget?.region?.id);
+    if (!live || tableContaining(v.state,widget.rowFrom) !== live.data) return null;
+    const line = v.state.doc.lineAt(widget.rowFrom), table = live.data;
+    const col = Number(cell.dataset.mpCol), range = widget.ranges[col];
+    if (line.from !== widget.rowFrom || !Number.isInteger(col) || col < 0 || col >= table.cols ||
+        !range || Number(cell.dataset.mpRow) !== line.from ||
+        range[0] !== Number(cell.dataset.mpFrom) || range[1] !== Number(cell.dataset.mpTo)) return null;
+    return { table, row:line.number-v.state.doc.lineAt(table.from).number, col };
+  }
+  function valid(t) {
+    return v.dom.isConnected && writable() && v.state.doc===t.doc && region()?.epoch===t.epoch &&
+      v.state.selection.eq(t.selection) && tableContaining(v.state,t.table.from)===t.table;
+  }
+  function commit(t,start,axis,to) {
+    if (!valid(t)) return false;
+    const doc = t.doc, tb = t.table, head = doc.lineAt(tb.from).number;
+    const lines = Array.from({length:tb.rows.length+2}, (_,i)=>doc.line(head+i));
+    const before = lines.map(l=>l.text);
+    const from = axis==="row" ? start.row : start.col;
+    const output = planTableMove(before,axis,from,to,{ranges:cellRangesOf, prefix:s=>tableLead(s).q});
+    if (!output) return false;
+    const changes = [];
+    for (let i=0;i<lines.length;i++) {
+      if (output[i]!==before[i]) changes.push({from:lines[i].from,to:lines[i].to,insert:output[i]});
+    }
+    if (!changes.length) return false;
+    const changeSet = v.state.changes(changes), next = changeSet.apply(doc);
+    const newRow = axis==="row" ? to : start.row, newCol = axis==="col" ? to : start.col;
+    const oldCell = cellRangesOf(lines[start.row])[start.col];
+    const destination = cellRangesOf(next.line(head+newRow))[newCol];
+    if (!oldCell || !destination ||
+        doc.sliceString(...oldCell)!==next.sliceString(...destination)) return false;
+    // The hovered/dragged cell need not own the existing selection. Preserve
+    // outside/multi-range selections through CM's ordinary change mapping.
+    const sel=t.selection.main, level=v.state.field(tableSelectionField,false);
+    const active=v.state.field(activeCellField,false);
+    let owner=level || active;
+    if (!owner && t.selection.ranges.length===1 && sel.from>=tb.from && sel.to<=tb.to) {
+      const line=doc.lineAt(sel.head), cells=cellRangesOf(line);
+      const col=cells.findIndex(([a,b])=>sel.from>=a && sel.to<=b);
+      if (col>=0) owner={rowFrom:line.from,col};
+    }
+    const selectionSpec={};
+    let expectedOwner=null;
+    if (owner && owner.rowFrom>=tb.from && owner.rowFrom<=tb.to && t.selection.ranges.length===1) {
+      const at=(i)=>i===from?to:from<to&&i>from&&i<=to?i-1:to<from&&i>=to&&i<from?i+1:i;
+      const i=doc.lineAt(owner.rowFrom).number-head, j=owner.col;
+      const newLine=next.line(head+(axis==="row"?at(i):i)), k=axis==="col"?at(j):j;
+      const a=cellRangesOf(lines[i])[j], b=cellRangesOf(newLine)[k];
+      if (!a || !b || doc.sliceString(...a)!==next.sliceString(...b)) return false;
+      const kind=level?.kind || "cell";
+      let anchor=b[0], end=b[1];
+      if (kind==="row") {anchor=newLine.from;end=newLine.to;}
+      else if (kind==="table") {anchor=tb.from;end=next.line(head+lines.length-1).to;}
+      else if (sel.from>=a[0] && sel.to<=a[1]) {anchor=b[0]+sel.anchor-a[0];end=b[0]+sel.head-a[0];}
+      else if (active && !level) end=anchor;
+      if ((kind==="row" || kind==="table" || kind==="col") && sel.anchor>sel.head && anchor<end) [anchor,end]=[end,anchor];
+      selectionSpec.selection=EditorSelection.range(anchor,end);
+      expectedOwner={kind,rowFrom:newLine.from,col:k};
+      selectionSpec.effects=[setActiveCell.of(null),setMovedTableSel.of(expectedOwner)];
+    }
+    const tr = v.state.update({changes:changeSet,...selectionSpec,userEvent:"move.table",
+      annotations:isolateHistory.of("full")});
+    // Regular CM transaction filters remain authoritative, including image
+    // protection and read-only mode. Never dispatch the unfiltered ChangeSet.
+    if (!tr.docChanged || !tr.newDoc.eq(next)) return false;
+    const after = tableContaining(tr.state,tb.from);
+    if (!after || after.from!==tb.from || after.to!==next.line(head+lines.length-1).to ||
+        after.cols!==tb.cols || after.rows.length!==tb.rows.length) return false;
+    const permute=(items,i,j)=>{const result=items.slice();result.splice(j,0,result.splice(i,1)[0]);return result;};
+    if (axis==="col" && !permute(tb.aligns,from,to).every((a,i)=>after.aligns[i]===a)) return false;
+    const oldRendered=[tb.headerBlock,...tb.rows], newRendered=[after.headerBlock,...after.rows];
+    const rowOrder=axis==="row" ? permute(oldRendered,from-1,to-1) : oldRendered;
+    for (let i=0;i<rowOrder.length;i++) {
+      const cells=Array.from({length:tb.cols},(_,k)=>rowOrder[i].cells[k]??"");
+      const expected=axis==="col" ? permute(cells,from,to) : cells;
+      if (expected.some((value,k)=>value!==(newRendered[i].cells[k]??""))) return false;
+    }
+    if (expectedOwner) {
+      const actual=tr.state.field(tableSelectionField,false);
+      if (!actual || actual.rowFrom!==expectedOwner.rowFrom || actual.col!==expectedOwner.col ||
+          actual.kind!==expectedOwner.kind || sourceTableBlockRange(tr.state)!==null) return false;
+    }
+    v.dispatch(tr);
+    if (expectedOwner) v.focus();
+    return true;
+  }
+  const controller=attachTableGrips(v,{
+    resolve,
+    begin(start) {
+      if (!writable() || !v.dom.isConnected || region()?.epoch == null) return null;
+      return {doc:v.state.doc,epoch:region().epoch,table:start.table,selection:v.state.selection};
+    },
+    valid,commit,
+  });
+  return {destroy:()=>controller.destroy()};
+});
+
 const tablePointerMappings = new WeakMap();
 function tablePointerPosition(owner, event, target = owner.dom.ownerDocument.elementFromPoint(event.clientX, event.clientY)) {
   const {clientX: x, clientY: y} = event;
@@ -5439,14 +5548,19 @@ const tableImeTailField = StateField.define({
     return value;
   },
 });
+const setMovedTableSel = StateEffect.define(); // owner coordinates in the reordered document
 const setTableSel = StateEffect.define(); // { kind, rowFrom, col } | null
 const tableSelectionField = StateField.define({
   create: () => null,
   update(value, tr) {
-    let v = value, explicit = false;
-    for (const e of tr.effects) if (e.is(setTableSel)) { v = e.value; explicit = true; }
+    let v = value, explicit = false, afterChange = false;
+    for (const e of tr.effects) {
+      if (e.is(setTableSel) || e.is(setMovedTableSel)) {
+        v = e.value; explicit = true; afterChange = e.is(setMovedTableSel);
+      }
+    }
     if (!v) return null;
-    if (tr.docChanged) {
+    if (tr.docChanged && !afterChange) {
       const rowFrom = tr.changes.mapPos(v.rowFrom, 1);
       const tables = tableTablesOf(tr.state);
       if (!tables.some((t) => rowFrom >= t.from && rowFrom <= t.to)) return null;   // 表没了/变形 ⇒ 收场
@@ -11341,6 +11455,7 @@ function boot(content) {
         cellBackgroundClick,
         editorContentDragDisabled,
         tableCellClick,
+        tableReorderPlugin,
         tablePointerFreezeLifecycle, // 手势解冻：mouseup 微任务 + 失焦/取消/组字兜底
         searchCellFocus,
         /* 【文章版式】配方字段 + 研报章节编号行装饰（编号在装饰属性上，源码零改动）。 */

@@ -17,14 +17,18 @@ export function createRawTreeCodec({ Tree, TreeBuffer, NodeProp }) {
     ]);
   }
 
-  function encodeNode(node, nodeSet) {
+  // Private Worker payloads are read-only until decoded. Structured clone preserves
+  // shared references, so the renderer need only deserialize one empty array.
+  const workerEmpty = Object.freeze([]);
+  function encodeNode(node, nodeSet, compact) {
     if (node instanceof TreeBuffer) {
       check(node.set === nodeSet, "Raw TreeBuffer belongs to a different NodeSet");
       return { k: "b", l: node.length, b: node.buffer.slice() };
     }
     check(node instanceof Tree, "Expected a genuine Tree or TreeBuffer");
     check(nodeSet.types[node.type.id] === node.type, "Raw Tree type is absent from NodeSet");
-    const props = node.propValues.map(([prop, value]) => {
+    const values = node.propValues;
+    const props = compact && !values.length ? workerEmpty : values.map(([prop, value]) => {
       const id = typeof prop === "number" ? prop : prop.id;
       const name = nameById.get(id);
       check(!!name, "Unsupported raw per-node property " + id + "; mixed/stopped trees are not raw");
@@ -33,13 +37,13 @@ export function createRawTreeCodec({ Tree, TreeBuffer, NodeProp }) {
     });
     return {
       k: "t", i: node.type.id, l: node.length,
-      p: Array.from(node.positions), v: props,
-      c: node.children.map((child) => encodeNode(child, nodeSet)),
+      p: compact && !node.positions.length ? workerEmpty : Array.from(node.positions), v: props,
+      c: compact && !node.children.length ? workerEmpty : node.children.map((child) => encodeNode(child, nodeSet, compact)),
     };
   }
 
-  function encode(tree, nodeSet) {
-    return { schema, types: manifest(nodeSet), root: encodeNode(tree, nodeSet) };
+  function encode(tree, nodeSet, compact = false) {
+    return { schema, types: manifest(nodeSet), root: encodeNode(tree, nodeSet, compact) };
   }
 
   function decodeNode(node, nodeSet) {
