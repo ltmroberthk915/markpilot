@@ -358,7 +358,7 @@ const ARTICLE_METHODS = new Set([
   'bind', 'unbind', 'aiStatus', 'aiDiag', 'aiRewrite', 'aiRewriteCancel',
   'wxStatus', 'wxConfigure', 'wxClear', 'wxVerify', 'wxPickCover', 'wxCreateDraft', 'wxAcknowledge',
 ]);
-const KNOWN_ENDPOINTS = new Set(['open', 'save', 'stat', 'edit', 'live', 'reading', 'docs/create', 'docs/saveAs', 'documents.fileState', 'documents.locate', 'documents.session', 'documents.recoveryList', 'documents.recoveryRead', 'documents.recoveryDiscard', 'docs/recent', 'docs/archive', 'documents.read', 'documents.applyEdits', 'documents.state', 'documents.reconcile', 'documents.recover', 'documents.discardRecovery', 'documents.undoGroup', 'documents.merge3', 'documents.reviewGroup', 'documents.reviewGroups', 'documents.undoGroups', 'documents.conflictOpen', 'documents.conflictResolve', 'documents.conflictCancel', 'documents.draftMirror', 'documents.draftRead', 'documents.draftClear', 'documents.reference', 'documents.answerOffer', 'documents.writeAnswer', 'documents.captureSelection', 'documents.readSelection', 'documents.editSelection', 'documents.editPrepare', 'documents.editArm', 'documents.editStatus', 'documents.editAbort', 'documents.proposalList', 'documents.proposalDecide', 'export/pdf', 'export/pdfCancel', 'diag']);
+const KNOWN_ENDPOINTS = new Set(['open', 'save', 'stat', 'edit', 'live', 'reading', 'docs/create', 'docs/saveAs', 'documents.fileState', 'documents.locate', 'documents.session', 'documents.recoveryList', 'documents.recoveryRead', 'documents.recoveryDiscard', 'docs/recent', 'docs/archive', 'documents.read', 'documents.applyEdits', 'documents.state', 'documents.reconcile', 'documents.recover', 'documents.discardRecovery', 'documents.undoGroup', 'documents.merge3', 'documents.reviewGroup', 'documents.reviewGroups', 'documents.undoGroups', 'documents.conflictOpen', 'documents.conflictResolve', 'documents.conflictCancel', 'documents.draftMirror', 'documents.draftRead', 'documents.draftClear', 'documents.reference', 'documents.answerOffer', 'documents.writeAnswer', 'documents.captureSelection', 'documents.readSelection', 'documents.editSelection', 'documents.editPrepare', 'documents.editArm', 'documents.editStatus', 'documents.editAbort', 'documents.proposalLookup', 'documents.proposalList', 'documents.proposalDecide', 'export/pdf', 'export/pdfCancel', 'diag']);
 const SESSION_MUTATING_ENDPOINTS = new Set(['open', 'save', 'edit', 'documents.writeAnswer', 'live', 'docs/create', 'docs/saveAs', 'docs/archive', 'documents.applyEdits', 'documents.recover', 'documents.discardRecovery', 'documents.undoGroup', 'documents.undoGroups', 'documents.merge3', 'documents.reviewGroup', 'documents.conflictResolve', 'documents.conflictCancel', 'documents.draftMirror', 'documents.draftClear']);
 /** 最近一次客户端布局诊断（仅当页面 URL 带 &mpdiag=1 时上报；生产不会有）。内存里只留最后一份。 */
 let lastDiag = null;
@@ -1321,6 +1321,45 @@ export function createHost(options = {}) {
     }).catch(() => { /* baseline 失败，下一次 tick 会补 */ });
   }
 
+  function handleEditProgress(req, res, url) {
+    const sessionId = url.searchParams.get('sessionId');
+    if (!sessionId || sessionId.length > 256) return sendJson(res, 400, badRequest('sessionId is required'));
+    const isolation = hostInternals.editIsolation;
+    if (!isolation) return sendJson(res, 503, badRequest('edit service unavailable'));
+    res.writeHead(200, {'content-type':'text/event-stream; charset=utf-8', 'cache-control':'no-store',
+      'x-content-type-options':'nosniff', 'connection':'keep-alive'});
+    const stream = {res};
+    liveStreams.add(stream);
+    let busy = false, pending, closed = false;
+    function write(value) {
+      if (closed) return;
+      if (busy) { pending = value; return; }
+      try {
+        busy = !res.write('data: ' + JSON.stringify(value) + '\n\n');
+      } catch { res.destroy(); }
+    }
+    function drain() {
+      busy = false;
+      if (pending !== undefined) {
+        const latest = pending;
+        pending = undefined;
+        write(latest);
+      }
+    }
+    res.on('drain', drain);
+    const unsubscribe = isolation.subscribeProgress(sessionId, write);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe();
+      liveStreams.delete(stream);
+      res.off('drain', drain);
+    };
+    res.on('close', close);
+    res.on('error', close);
+    req.on('aborted', close);
+  }
+
   function resolveOptions(payload, invocation) {
     const cwd = invocation?.cwd ?? payload?.cwd;
     return { ...(typeof cwd === 'string' && cwd ? {cwd} : {}), ...(invocation?.signal ? {signal:invocation.signal} : {}) };
@@ -2202,6 +2241,9 @@ export function createHost(options = {}) {
         case 'documents.editSelection':
           if (authority !== MODEL_TOOL) return badRequest('model tool authority required');
           return await documents.editSelection(payload, invocation, invocation?.policy, execution);
+        case 'documents.proposalLookup':
+          if (authority === MODEL_TOOL) return badRequest('review is editor-only');
+          return await proposals.lookup(payload);
         case 'documents.proposalList':
         case 'documents.proposalDecide':
           if (authority === MODEL_TOOL) return badRequest('review is editor-only');
@@ -2527,6 +2569,10 @@ export function createHost(options = {}) {
         }
         if (req.method === 'GET' && pathname === API_PREFIX + 'watch') {
           await handleWatch(req, res, url);
+          return;
+        }
+        if (req.method === 'GET' && pathname === API_PREFIX + 'edit-progress') {
+          handleEditProgress(req, res, url);
           return;
         }
         if (isRead && pathname === API_PREFIX + 'diag') {

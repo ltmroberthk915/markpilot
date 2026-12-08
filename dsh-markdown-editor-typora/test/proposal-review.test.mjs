@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { createProposalReview } from '../lib/proposal-review.js';
 
 function fixture(t, text) {
@@ -53,6 +54,12 @@ function fixture(t, text) {
     },
     async list() {
       return (await svc.list({ path })).value.items;
+    },
+    lookup(requestIds) {
+      return svc.lookup({ requestIds });
+    },
+    saveReceipt(payload) {
+      return svc.saveEditReceipt(payload);
     },
     decide(id, decision) {
       return svc.decide({ path, id, decision });
@@ -106,6 +113,58 @@ test('pending and partial decisions survive reopen and ordinary saves retain ori
   assert.equal((await f.decide(b.id, 'reject')).ok, true);
   assert.equal(f.disk(), '新句一。原句二。');
   assert.equal((await f.list()).length, 0);
+});
+
+test('historical receipts require exact request IDs and only expose the current review count and timestamp', async (t) => {
+  const id = 'e373f055-637f-47a1-98e5-9ccf0b8999d7';
+  const unknown = '854d27a7-ae82-46be-999b-2404cf76a670';
+  const f = fixture(t, '原文');
+  assert.deepEqual(await f.lookup([id]), { ok: true, value: [] });
+  assert.equal(existsSync(join(f.path, '..', 'edit-proposals.sqlite')), false);
+  for (const invalid of [undefined, id, [id.slice(0, 8)], ['%'], [12], Array(65).fill(id)]) {
+    assert.equal((await f.lookup(invalid)).error.code, 'MP_REVIEW_INVALID');
+  }
+  const stage = await f.stage(id, 0, 2, '建议');
+  const [item] = stage.value.items;
+  f.reopen();
+  const result = await f.lookup([unknown, id, id]);
+  assert.equal(result.value.length, 1);
+  const [receipt] = result.value;
+  assert.ok(Number.isSafeInteger(receipt.touched));
+  assert.deepEqual(receipt, { requestId: id, touched: receipt.touched, pending: 1 });
+  assert.equal((await f.decide(item.id, 'reject')).ok, true);
+  f.reopen();
+  assert.equal((await f.lookup([id])).value[0].pending, 0);
+  assert.equal(f.writes, 0);
+});
+
+test('request, terminal status and standardized stream blocks survive separate connections and retries', async (t) => {
+  const f = fixture(t, '原文'), requestId = 'e373f055-637f-47a1-98e5-9ccf0b8999d7';
+  const save = async (phase, fields) => assert.equal((await f.saveReceipt({ requestId, phase, ...fields })).ok, true);
+  await save('request', { text: '修改要求' });
+  f.reopen();
+  await save('result', { text: '生成失败', reasoning: 'test block', reasoningTruncated: true });
+  await save('request', { text: '修改要求' });
+  f.reopen();
+  const [row] = (await f.lookup([requestId])).value;
+  assert.deepEqual(row, { requestId, touched: row.touched, instruction: '修改要求', result: '生成失败', reasoning: 'test block', reasoningTruncated: true });
+  assert.equal((await f.stage(requestId, 0, 2, '建议')).ok, true);
+  assert.equal((await f.lookup([requestId])).value[0].pending, 1);
+});
+
+test('older databases can return a real review count before any new receipt is written', async (t) => {
+  const f = fixture(t, '原文'), requestId = '854d27a7-ae82-46be-999b-2404cf76a670';
+  const database = new DatabaseSync(join(f.path, '..', 'edit-proposals.sqlite'));
+  try {
+    database.exec('CREATE TABLE proposals (doc TEXT,request TEXT,signature TEXT,items TEXT,touched INTEGER,PRIMARY KEY(doc,request))');
+    database.prepare('INSERT INTO proposals VALUES(?,?,?,?,?)').run(f.path, requestId, 'fixture', '[]', 100);
+    assert.deepEqual((await f.lookup([requestId])).value, [{ requestId, touched: 100, pending: 0 }]);
+    assert.equal(database.prepare("SELECT 1 FROM sqlite_master WHERE name='edit_receipts'").get(), undefined);
+  } finally {
+    database.close();
+  }
+  assert.equal((await f.saveReceipt({ requestId, phase: 'reasoning', reasoning: 'block' })).ok, true);
+  assert.equal((await f.lookup([requestId])).value[0].reasoning, 'block');
 });
 
 test('a selected TeX token yields the complete formula as one review unit', async (t) => {

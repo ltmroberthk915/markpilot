@@ -357,6 +357,10 @@ test('apply(ctx) 挂 prefix 路由；open/save/stat/edit 走 mock ctx.fs 与真�
     assert.equal(typeof v1, 'string');
     assert.equal(opened.json.value.displayPath, normalize('D:/docs/a.md'));
 
+    const receipts = await postJson(port, '/dsh-markdown-editor-typora/api/documents.proposalLookup', { requestIds: [] });
+    assert.equal(receipts.status, 200);
+    assert.deepEqual(receipts.json, { ok: true, value: [] });
+
     // 缺 path → 明确 bad-request
     const noPath = await postJson(port, '/dsh-markdown-editor-typora/api/open', {});
     assert.equal(noPath.json.ok, false);

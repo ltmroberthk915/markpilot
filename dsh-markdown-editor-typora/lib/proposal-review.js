@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const require = createRequire(import.meta.url);
@@ -11,6 +11,7 @@ const contextLength = 48;
 const sideContextLength = 16;
 const settledRetention = 7 * 24 * 60 * 60 * 1000;
 const activeWrites = new Set();
+const requestUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function ownerRunning(op) {
   if (op.pid === process.pid) return activeWrites.has(op.token);
@@ -228,14 +229,16 @@ function position(item, text, hash) {
 // a crash an exact resulting buffer can be recognized; it is never applied twice.
 export function createProposalReview({ directory, readLive, applyLive }) {
   let db;
+  const databasePath = join(directory, 'edit-proposals.sqlite');
   function store() {
     if (db) return db;
     mkdirSync(directory, { recursive: true });
     const { DatabaseSync } = require('node:sqlite');
-    db = new DatabaseSync(join(directory, 'edit-proposals.sqlite'));
+    db = new DatabaseSync(databasePath);
     db.exec(
       'PRAGMA busy_timeout=3000; CREATE TABLE IF NOT EXISTS proposals (doc TEXT NOT NULL, request TEXT NOT NULL, signature TEXT NOT NULL, items TEXT NOT NULL, touched INTEGER NOT NULL, PRIMARY KEY(doc,request)); CREATE TABLE IF NOT EXISTS review_writes (doc TEXT PRIMARY KEY, intent TEXT NOT NULL)',
     );
+    db.exec('CREATE TABLE IF NOT EXISTS edit_receipts (request TEXT PRIMARY KEY, instruction TEXT, result TEXT, reasoning TEXT, truncated INTEGER, touched INTEGER NOT NULL)');
     return db;
   }
   function transaction(fn) {
@@ -435,6 +438,60 @@ export function createProposalReview({ directory, readLive, applyLive }) {
     } else throw badInput();
     return view(await snapshot(path));
   }
+  function saveEditReceipt({ requestId, phase, text, reasoning, reasoningTruncated }) {
+    if (typeof requestId !== 'string' || !requestUuid.test(requestId) ||
+        !['request', 'result', 'reasoning'].includes(phase) ||
+        (phase !== 'reasoning' && (typeof text !== 'string' || !text)) ||
+        (phase === 'reasoning' && !reasoning) ||
+        (reasoning !== undefined && typeof reasoning !== 'string'))
+      throw fail('MP_REVIEW_INVALID', '无效的修改回执');
+    store().prepare(`
+      INSERT INTO edit_receipts (request,instruction,result,reasoning,truncated,touched)
+      VALUES (?,?,?,?,?,?)
+      ON CONFLICT(request) DO UPDATE SET
+        instruction=coalesce(excluded.instruction,instruction),
+        result=coalesce(excluded.result,result),
+        reasoning=coalesce(excluded.reasoning,reasoning),
+        truncated=coalesce(excluded.truncated,truncated),
+        touched=excluded.touched`).run(
+      requestId, phase === 'request' ? text : null, phase === 'result' ? text : null,
+      reasoning ?? null, reasoning === undefined ? null : Number(!!reasoningTruncated), Date.now(),
+    );
+  }
+  function lookup({ requestIds } = {}) {
+    if (!Array.isArray(requestIds) || requestIds.length > 64 ||
+        requestIds.some(id => typeof id !== 'string' || !requestUuid.test(id)))
+      throw fail('MP_REVIEW_INVALID', '无效的修改请求编号');
+    const ids = [...new Set(requestIds)];
+    if (!ids.length || (!db && !existsSync(databasePath))) return [];
+    const connection = db ?? new (require('node:sqlite').DatabaseSync)(databasePath, { readOnly: true });
+    try {
+      const placeholders = ids.map(() => '?').join(',');
+      const proposals = connection.prepare(
+        'SELECT request AS requestId, json_array_length(items) AS pending, touched ' +
+        'FROM proposals WHERE request IN (' + placeholders + ') GROUP BY request HAVING count(*)=1',
+      ).all(...ids);
+      const rows = new Map(proposals.map(({ requestId, pending, touched }) => [requestId, { requestId, pending, touched }]));
+      // A read-only lookup can be the first operation after an upgrade.
+      if (connection.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='edit_receipts'").get()) {
+        const receipts = connection.prepare('SELECT request AS requestId,instruction,result,reasoning,truncated,touched FROM edit_receipts WHERE request IN (' + placeholders + ')').all(...ids);
+        for (const receipt of receipts) {
+          const row = rows.get(receipt.requestId) || { requestId: receipt.requestId };
+          row.touched = Math.max(row.touched || 0, receipt.touched);
+          if (receipt.instruction !== null) row.instruction = receipt.instruction;
+          if (receipt.result !== null) row.result = receipt.result;
+          if (receipt.reasoning !== null) {
+            row.reasoning = receipt.reasoning;
+            row.reasoningTruncated = !!receipt.truncated;
+          }
+          rows.set(receipt.requestId, row);
+        }
+      }
+      return ids.filter(id => rows.has(id)).map(id => rows.get(id));
+    } finally {
+      if (connection !== db) connection.close();
+    }
+  }
   function safe(fn) {
     return async (p) => {
       try {
@@ -446,6 +503,8 @@ export function createProposalReview({ directory, readLive, applyLive }) {
   }
   return {
     stage: safe(stage),
+    lookup: safe(lookup),
+    saveEditReceipt: safe(saveEditReceipt),
     list: safe(async ({ path }) => view(await snapshot(path))),
     decide: safe(decide),
     close() {
