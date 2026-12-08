@@ -3516,10 +3516,110 @@ function applyMirrorDelta(mirror,event){
       .mp-chat-receipt button:disabled { cursor: default; }
       .mp-chat-receipt :is(pre,[role=status]) { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
       .mp-chat-receipt pre { margin: 2px 0; max-height: 16em; overflow: auto; white-space: pre-wrap; }
+      .mp-edit-history { min-width: 0; margin-block: 8px; overflow-wrap: anywhere; }
+      .mp-edit-history p { margin: 8px 0; white-space: pre-wrap; }
+      .mp-edit-history details { color: var(--dsw-alias-label-secondary, inherit); }
+      .mp-edit-history summary { cursor: pointer; }
+      .mp-edit-history pre { font: inherit; max-height: 22em; overflow: auto; white-space: pre-wrap; }
     `;
+
+    // Read this completed turn from the same DSH event window used on reopen.
+    function editTurnReceipt(entries, turn) {
+      if (!turn?.start || !turn.end || !entries?.length) return null;
+      let left = 0, right = entries.length;
+      while (left < right) {
+        const mid = (left + right) >>> 1;
+        if (entries[mid].event.seq < turn.start.seq) left = mid + 1;
+        else right = mid;
+      }
+      const start = left;
+      const receipt = {};
+      let nativeId, modelStep = false;
+      for (let i = start; i < entries.length; i++) {
+        const {type, data, seq} = entries[i].event;
+        if (seq > turn.end.seq) break;
+        if (type === "step/start") modelStep = true;
+        if (type === "user/message") {
+          const id = /^mp-edit-(?:user|result)-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(data?.id);
+          if (id) nativeId = id[1];
+        }
+        if (type !== "plugin:markpilot/edit-receipt" || !data) continue;
+        // Earlier repaired sessions retained the original receipt envelopes.
+        const text = data.content?.[0]?.type === "text" && data.content[0].text;
+        if (typeof text === "string") {
+          if (data.id?.startsWith("mp-edit-user-")) receipt.instruction = text;
+          if (data.id?.startsWith("mp-edit-result-")) receipt.result = text;
+        }
+      }
+      if (nativeId) return {id: nativeId, native: true};
+      if (Object.keys(receipt).length) return receipt;
+      for (let i = start - 1; i >= 0; i--) {
+        const {type, data} = entries[i].event;
+        if (type === "turn/end" || type === "turn/start") break;
+        if (type !== "agent/inbox/spliced" || !data?.inserted?.length) continue;
+        if (data.inserted.length !== 1) return null;
+        const msg = data.inserted[0];
+        const match = /^mp-edit:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.exec(msg?.source?.rpcId);
+        if (match && msg.role === "user" && msg.source.kind === "user" &&
+            msg.content?.[0]?.text?.startsWith("[[mp-edit:" + match[1] + "]]"))
+          return {id: match[1], mixed: modelStep};
+        break;
+      }
+      return null;
+    }
+
+    function createLiveEditSource(sessionId, connect = url => new EventSource(url)) {
+      const listeners = new Set();
+      let source, value = null, handedOff;
+      function update(next) {
+        if (next === value) return;
+        value = next;
+        for (const listener of listeners) listener();
+      }
+      return {
+        getSnapshot: () => value,
+        subscribe(listener) {
+          listeners.add(listener);
+          if (!source) {
+            const stream = connect(API_BASE + "edit-progress?sessionId=" + encodeURIComponent(sessionId));
+            source = stream;
+            stream.onmessage = event => {
+              if (source !== stream) return;
+              let data;
+              try { data = JSON.parse(event.data); } catch { return; }
+              if (data === null) { update(null); return; }
+              if (data.sessionId !== sessionId || !data.requestId || data.requestId === handedOff) return;
+              if (data.status !== "running" && value?.requestId !== data.requestId) return;
+              update(data);
+            };
+          }
+          return () => {
+            listeners.delete(listener);
+            if (!listeners.size) {
+              const stream = source;
+              source = undefined;
+              stream?.close();
+              value = null;
+            }
+          };
+        },
+        handOff(id) {
+          if (value?.requestId !== id) return;
+          handedOff = id;
+          update(null);
+        },
+      };
+    }
 
     function registerInsertReceipts(ctx) {
       const h = React.createElement;
+      const sources = new WeakMap();
+      function liveFor(binding, id) {
+        if (!binding) return null;
+        let source = sources.get(binding);
+        if (!source) sources.set(binding, source = createLiveEditSource(id));
+        return source;
+      }
       const empty = Object.freeze([]);
       const emptySource = { getSnapshot: () => empty, subscribe: () => () => {} };
       const targetLabel = path => path.split(/[\\/]/).filter(Boolean).slice(-2).join(" / ");
@@ -3616,10 +3716,58 @@ function applyMirrorDelta(mirror,event){
           message && h("span", {role: "status"}, message));
       }
 
+      const lookupEdit = id => api("documents.proposalLookup", {requestIds: [id]});
+
+      function EditHistory({receipt, mode, live}) {
+        const id = receipt.id;
+        const [stored, setStored] = React.useState(undefined);
+        const [lookupError, setLookupError] = React.useState(false);
+        const verbose = React.useSyncExternalStore(mode.subscribe, mode.expanded, mode.expanded);
+        const [manual, setManual] = React.useState(null);
+        const open = manual ?? verbose;
+        React.useEffect(() => {
+          if (!id) return;
+          let active = true;
+          lookupEdit(id).then(result => {
+            if (!active) return;
+            if (result?.ok) setStored(result.value?.find(row => row.requestId === id) || null);
+            else setLookupError(true);
+          }).catch(() => { if (active) setLookupError(true); });
+          return () => { active = false; };
+        }, [id]);
+        React.useLayoutEffect(() => {
+          if (id && (stored !== undefined || lookupError)) live?.handOff(id);
+        }, [id, stored, lookupError, live]);
+        if (lookupError) return h("small", {role:"status"}, "暂时无法读取修改记录。");
+        if (id && stored === undefined) return null;
+        const instruction = receipt.native ? null : stored?.instruction || receipt.instruction;
+        const result = receipt.native ? null : stored?.result || receipt.result;
+        const reasoning = stored?.reasoning;
+        if (!instruction && !result && !reasoning) {
+          if (receipt.native || receipt.mixed || !id) return null;
+          const pending = stored?.pending;
+          return h("div", {className: "mp-edit-history", "data-mp-edit-history": "legacy"},
+            h("p", null, pending > 0 ? "修改此处 · 还有 " + pending + " 项待审" :
+              pending === 0 ? "修改此处 · 已生成建议，当前无待审项" : "修改此处"),
+            h("small", null, "此轮未保存思考记录。"));
+        }
+        return h("div", {className: "mp-edit-history", "data-mp-edit-history": "receipt"},
+          instruction && h("p", null, instruction),
+          reasoning && h("details", {open}, h("summary", {onClick: event => {
+            event.preventDefault();
+            setManual(!open);
+          }}, "思考"),
+            h("pre", null, reasoning), stored?.reasoningTruncated && h("small", null, "仅保存了前一部分思考。")),
+          result && h("p", null, result));
+      }
+
       function InsertTail(props) {
         const roots = props.useToolCalls(String(props.turn.turn));
         const endSeq = props.turn.end?.seq ?? props.seq ?? Infinity;
         const rows = React.useMemo(() => receipts(roots, endSeq), [roots, endSeq]);
+        const historyStart = React.useSyncExternalStore(props.history.subscribe, props.history.first, props.history.first);
+        const edit = React.useMemo(() => editTurnReceipt(props.history.read(), props.turn),
+          [props.history, historyStart, props.turn.start, props.turn.end]);
         const tail = props.turn.data?.get?.("turn-tail");
         const candidate = props.useChat(snapshot => {
           if (!tail?.closing || tail.branchUnavailable) return false;
@@ -3631,8 +3779,9 @@ function applyMirrorDelta(mirror,event){
           }
           return false;
         });
-        if (!rows.length && !candidate) return null;
-        return h("div", null, candidate && h(AnswerAction, {turn: tail.turn, endSeq: tail.seq, answerSeq: tail.closing.finalNode.seq,
+        if (!rows.length && !candidate && !edit) return null;
+        return h("div", null, edit && h(EditHistory, {key: edit.id || "receipt", receipt: edit, mode: props.editMode, live: props.editLive}),
+          candidate && h(AnswerAction, {turn: tail.turn, endSeq: tail.seq, answerSeq: tail.closing.finalNode.seq,
           request: props.answerRequest, runReceipt: props.runReceipt}), rows.map(receipt => h(ReceiptRow, {
           key: receipt.groupId, receipt, run: props.runReceipt,
         })));
@@ -3643,7 +3792,17 @@ function applyMirrorDelta(mirror,event){
         inject: sessionId => {
           const binding = scope.sessions.binding(sessionId);
           const chat = binding && scope.uiConversation.binding(binding).target("chat");
+          const source = binding?.eventSource;
+          const read = () => source?.getSnapshot()?.entries || empty;
+          let form;
+          try { form = (hostConfigForms || scope.get?.("configForms"))?.get?.("ui-chat"); } catch { /* optional */ }
           return {
+            editLive: liveFor(binding, sessionId),
+            history: {read, first: () => read()[0], subscribe: callback => source?.subscribe(callback) || (() => {})},
+            editMode: {
+              expanded: () => !form || form.getSnapshot().value?.transcriptView === "verbose",
+              subscribe: callback => form?.subscribe(callback) || (() => {}),
+            },
             keyedHooks: {
               toolCalls: turn => chat?.getSnapshot()?.nodes.turnDataSource(Number(turn), "tool-call") || emptySource,
             },
@@ -3655,6 +3814,32 @@ function applyMirrorDelta(mirror,event){
         },
       }, InsertTail));
       if (typeof ctx.inject === "function") ctx.inject(["uiConversation", "slots", "sessions"], bind);
+
+      function LiveText({value}) {
+        const body = React.useRef(null);
+        const follow = React.useRef(true);
+        React.useLayoutEffect(() => {
+          if (body.current && follow.current) body.current.scrollTop = body.current.scrollHeight;
+        }, [value.reasoning]);
+        if (!value.reasoning) return value.status === "running"
+          ? h("small", {"data-mp-live-edit": value.requestId}, "正在生成修改建议…") : null;
+        return h("details", {className:"mp-edit-history", open:true, "data-mp-live-edit":value.requestId},
+          h("summary", null, value.status === "running" ? "修改此处 · 思考中" : "修改此处 · 思考"),
+          h("pre", {ref:body, style:{maxHeight:"8em"}, onScroll:event => {
+            const el = event.currentTarget;
+            follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+          }}, value.reasoning));
+      }
+      function LiveDock({useLiveEdit}) {
+        const value = useLiveEdit(item => item);
+        return value ? h(LiveText, {key:value.requestId, value}) : null;
+      }
+      if (typeof ctx.inject === "function") ctx.inject(["slots","sessions"], scope =>
+        scope.slots.inject("conversation.input.dock", () => scope.slots.register({
+          name:"conversation.input.dock", id:"markpilot-live-edit", order:50,
+          inject: sessionId => ({hooks:{liveEdit:liveFor(scope.sessions.binding(sessionId),sessionId) ||
+            {getSnapshot:() => null, subscribe:() => () => {}}}}),
+        }, LiveDock)));
     }
 
     function referenceSuffix(signature) {
@@ -6174,6 +6359,8 @@ function chainReadingClose(savePromise, release) {
 }
 
 const __test = {
+  createLiveEditSource,
+  editTurnReceipt,
       createArticleForwarder,
       /* ARTICLE_METHODS 在 factory 内更后面才初始化（const）；用取值器避免 TDZ。 */
       articleMethods: () => ARTICLE_METHODS,

@@ -2,6 +2,7 @@
 // can apply it to the captured live buffer. The parent chat retains its history.
 import { planDocumentInsertion } from './documents-service.js';
 import { randomUUID } from 'node:crypto';
+import { createEditReasoning } from './edit-reasoning.js';
 import { extractDiscussionExcerpt } from './discussion-excerpt.js';
 
 export const EDIT_RPC_PREFIX = 'mp-edit:';
@@ -137,7 +138,13 @@ export function createEditIsolation(options = {}) {
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const uuid = typeof options.uuid === 'function' ? options.uuid : randomUUID;
   const records = new Map();
+  const viewers = new Map();
   let installed = false;
+
+  async function saveReceipt(record, fields) {
+    const result = await options.proposals.saveEditReceipt({ requestId: record.nonce, ...fields });
+    if (!result?.ok) throw new Error(result?.error?.message || '修改回执未能保存');
+  }
 
   function getService(name) {
     try {
@@ -176,6 +183,44 @@ export function createEditIsolation(options = {}) {
     return null;
   }
 
+  function progressOf(record) {
+    if (!record || record.startedAt === null) return null;
+    const display = record.liveReasoning?.finish() || record;
+    return {sessionId:record.sessionId, requestId:record.nonce, turn:record.turn,
+      status:record.status, reasoning:display.reasoning || '', truncated:!!display.reasoningTruncated};
+  }
+
+  // One bounded snapshot per subscribed session. First text is immediate;
+  // later tokens share a paint interval. There is no work for idle viewers.
+  function publishProgress(record, coalesce = false) {
+    const listeners = viewers.get(record.sessionId);
+    if (!listeners?.size) return;
+    if (coalesce && record.sentReasoning) {
+      record.progressTimer ??= setTimeout(() => {
+        record.progressTimer = null;
+        publishProgress(record);
+      }, 64);
+      return;
+    }
+    clearTimeout(record.progressTimer);
+    record.progressTimer = null;
+    const progress = progressOf(record);
+    if (!progress) return;
+    record.sentReasoning ||= !!progress.reasoning;
+    for (const listener of listeners) listener(progress);
+  }
+
+  function subscribeProgress(sessionId, listener) {
+    let listeners = viewers.get(sessionId);
+    if (!listeners) viewers.set(sessionId, listeners = new Set());
+    listeners.add(listener);
+    listener(progressOf(activeForSession(sessionId)));
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) viewers.delete(sessionId);
+    };
+  }
+
   function finish(record, status, value, error) {
     if (!record) return;
     record.status = status;
@@ -186,6 +231,7 @@ export function createEditIsolation(options = {}) {
     if (status === 'cancelled') {
       try { record.controller.abort(error || new Error('edit-cancelled')); } catch { /* 已停 */ }
     }
+    publishProgress(record);
   }
 
   async function prepare(payload) {
@@ -318,9 +364,18 @@ export function createEditIsolation(options = {}) {
     return { ok: true, value: { status: record.status } };
   }
 
-  function persistUser(record, agent) {
+  async function persistUser(record, agent) {
     if (record.persistedUser) return true;
     try {
+      const head = agent.session.surface?.nodes?.[0];
+      if (head === undefined || agent.session.eventAt?.(head)?.type !== 'system/message') {
+        // The first regular turn owns the protected system head. Store this
+        // edit under the waking inbox marker in the plugin's own database.
+        await saveReceipt(record, {phase: 'request', text: record.intent});
+        record.logOnly = true;
+        record.persistedUser = true;
+        return true;
+      }
       agent.session.append('user/message', {
         id: 'mp-edit-user-' + record.nonce,
         role: 'user',
@@ -335,11 +390,17 @@ export function createEditIsolation(options = {}) {
     }
   }
 
-  function persistResult(record, agent, text) {
-    if (record.persistedResult) return true;
+  async function persistResult(record, agent, text) {
+    if (!record.persistedUser || record.persistedResult) return true;
     const body = typeof text === 'string' && text.trim() ? text.trim() : '修改流程已结束。';
     // This is a plugin receipt emitted in pre-step, before the host opens a model step.
     try {
+      const reasoning = record.reasoning ? {reasoning: record.reasoning, reasoningTruncated: !!record.reasoningTruncated} : {};
+      if (record.logOnly) {
+        await saveReceipt(record, {phase: 'result', text: body, ...reasoning});
+        record.persistedResult = true;
+        return true;
+      }
       agent.session.append('user/message', {
         id: 'mp-edit-result-' + record.nonce,
         role: 'user',
@@ -347,6 +408,7 @@ export function createEditIsolation(options = {}) {
         source: { kind: 'markpilot-edit-result', form: 'notice', summary: body.slice(0, 120) },
       }, { surfaceOp: 'append' });
       record.persistedResult = true;
+      if (record.reasoning) await saveReceipt(record, {phase: 'reasoning', ...reasoning});
       return true;
     } catch (error) {
       record.persistError = String(error?.message || error);
@@ -403,7 +465,7 @@ export function createEditIsolation(options = {}) {
       };
       if (selection.reasoningEffort !== undefined) request.reasoningEffort = selection.reasoningEffort;
       if (Number.isSafeInteger(agent.options?.maxTokens) && agent.options.maxTokens > 0) request.maxTokens = agent.options.maxTokens;
-      const streamed = await streamOnce(llm, request, runSignal);
+      const streamed = await streamOnce(llm, request, runSignal, record);
       if (!streamed.ok) return streamed;
       if (runSignal?.aborted) return coded('MP_EDIT_CANCELLED', '已停止修改');
       if (streamed.attemptedTool) return coded('MP_EDIT_FORMAT', '模型返回了工具调用，未执行');
@@ -435,7 +497,9 @@ export function createEditIsolation(options = {}) {
     }
   }
 
-  async function streamOnce(llm, request, signal) {
+  async function streamOnce(llm, request, signal, record) {
+    const reasoning = createEditReasoning();
+    record.liveReasoning = reasoning;
     let attemptedTool = false;
     let finish;
     let text = '';
@@ -443,6 +507,10 @@ export function createEditIsolation(options = {}) {
     try {
       for await (const chunk of llm.stream(request)) {
         if (!chunk || typeof chunk !== 'object') continue;
+        if (reasoning.read(chunk)) {
+          publishProgress(record, true);
+          continue;
+        }
         if (chunk.type === 'text-delta') {
           deltaText += String(chunk.text || '');
           continue;
@@ -465,6 +533,10 @@ export function createEditIsolation(options = {}) {
     } catch (error) {
       if (signal && signal.aborted) return { ok: false, cancelled: true, error: { code: 'MP_EDIT_CANCELLED', message: '已停止修改' } };
       return coded('MP_EDIT_LLM', String(error?.message || error));
+    } finally {
+      Object.assign(record, reasoning.finish());
+      record.liveReasoning = null;
+      if (record.progressTimer) publishProgress(record);
     }
     if (finish && finish.kind === 'aborted') {
       return { ok: false, cancelled: true, error: { code: 'MP_EDIT_CANCELLED', message: '已停止修改' } };
@@ -594,7 +666,7 @@ export function createEditIsolation(options = {}) {
     }
 
     const agent = payload?.agent;
-    if (!persistUser(record, agent)) {
+    if (!await persistUser(record, agent)) {
       finish(record, 'failed', undefined, {
         code: 'MP_EDIT_PERSIST',
         message: '修改指令未能写入当前对话',
@@ -602,30 +674,32 @@ export function createEditIsolation(options = {}) {
       return noMarkers();
     }
     record.status = 'running';
+    record.turn = payload.turn;
     record.startedAt = nowMs(now);
+    publishProgress(record);
     let outcome;
     try {
       outcome = await run(record, payload, payload?.signal);
     } catch (error) {
       if (payload?.signal && payload.signal.aborted) {
         finish(record, 'cancelled', undefined, { code: 'MP_EDIT_CANCELLED', message: '已停止修改' });
-        persistResult(record, agent, cancelText());
+        await persistResult(record, agent, cancelText());
         throw error;
       }
       outcome = coded(error?.code || 'MP_EDIT_FAILED', String(error?.message || error));
     }
     if (outcome.ok === true) {
-      persistResult(record, agent, successText(outcome));
+      await persistResult(record, agent, successText(outcome));
       finish(record, 'done', outcome.value, null);
     } else if (outcome.cancelled === true) {
-      persistResult(record, agent, cancelText());
+      await persistResult(record, agent, cancelText());
       finish(record, 'cancelled', undefined, outcome.error || { code: 'MP_EDIT_CANCELLED', message: '已停止修改' });
     } else {
       const error = outcome.error || { code: 'MP_EDIT_FAILED', message: '修改失败' };
       const text = error.code === 'MP_EDIT_REFERENCE_EMPTY'
         ? '没有找到与本次修改相关的最近讨论，未执行修改；请补充要参考的内容，或直接在指令里说明修改要求。'
         : failureText(error);
-      persistResult(record, agent, text);
+      await persistResult(record, agent, text);
       finish(record, 'failed', undefined, error);
     }
     return noMarkers();
@@ -647,6 +721,7 @@ export function createEditIsolation(options = {}) {
     prepare,
     arm,
     status,
+    subscribeProgress,
     abort,
     preStep,
     install,
