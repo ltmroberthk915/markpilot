@@ -132,8 +132,8 @@ function createMockContext(fs, options = {}) {
   return { ctx, routes };
 }
 
-function startServer(route) {
-  const server = http.createServer((req, res) => { route.handler(req, res); });
+function startServer(route, peer) {
+  const server = http.createServer((req, res) => { route.handler(req, res, peer); });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
   });
@@ -467,8 +467,58 @@ test('requestRejection 决定放行/拒绝（宿主栅栏，插件不做 Host/Or
   }
 });
 
-test('宿主无 connection / 无 requestRejection：fail-closed 503 host-auth-unavailable', async () => {
-  for (const connection of [undefined, {}, { requestRejection: 'nope' }]) {
+test('DSH 0.3 通过路由的 owner Peer 打开最近文档、加载资源和监听文件，无需重复认证', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mp-webserver-'));
+  const oldAppData = process.env.APPDATA;
+  process.env.APPDATA = dir;
+  const path = join(dir, 'note.md');
+  const lifetime = new AbortController();
+  const peer = { id: 'owner-A', principal: { kind: 'owner' }, signal: lifetime.signal };
+  const connection = { admit: assert.fail };
+  const { ctx, routes } = createMockContext(createMockFs({ [path]: 'note' }), { connection });
+  apply(ctx);
+  const { server, port } = await startServer(routes[0], peer);
+  let stream;
+  try {
+    await writeFile(path, 'note');
+    const recent = await postJson(port, '/dsh-markdown-editor-typora/api/docs/recent', { op: 'push', workspace: dir, path });
+    assert.equal(recent.status, 200, recent.body);
+    assert.deepEqual(recent.json.value.items, [path]);
+    assert.equal(routes[0].auth, 'required');
+    assert.equal((await rawRequest(port, { path: '/dsh-markdown-editor-typora/core.json' })).status, 200);
+    stream = await openSse(port, '/dsh-markdown-editor-typora/api/watch?path=' + encodeURIComponent(path));
+    await stream.waitFor(raw => raw.includes('event: ready'));
+    lifetime.abort();
+    await waitUntil(() => stream.res.complete || stream.res.destroyed);
+    assert.equal((await postJson(port, '/dsh-markdown-editor-typora/api/open', { path })).status, 403);
+  } finally {
+    destroySse(stream);
+    await stopServer(server);
+    if (oldAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = oldAppData;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH 0.3 无效 Peer 不得退回旧版认证，客户端不能自报 owner', async () => {
+  const owner = { id: 'owner-A', principal: { kind: 'owner' }, signal: new AbortController().signal };
+  const { ctx, routes } = createMockContext(createMockFs({}), { connection: ALLOW_CONNECTION });
+  apply(ctx);
+  for (const peer of [null, {}, { ...owner, id: ' ' }, { ...owner, signal: undefined },
+    { ...owner, signal: AbortSignal.abort() }, { ...owner, principal: { kind: 'guest' } }]) {
+    const { server, port } = await startServer(routes[0], peer);
+    try {
+      const res = await postJson(port, '/dsh-markdown-editor-typora/api/open', { peer: owner }, { 'x-dsh-peer': 'owner-A' });
+      assert.equal(res.status, 403, res.body);
+      assert.equal((await rawRequest(port, { path: '/dsh-markdown-editor-typora/core.json' })).status, 403);
+    } finally {
+      await stopServer(server);
+    }
+  }
+});
+
+test('无宿主 Peer 也无 requestRejection：fail-closed 503 host-auth-unavailable', async () => {
+  for (const connection of [undefined, {}, { requestRejection: 'nope' }, { admit: assert.fail }]) {
     const fs = createMockFs({ 'D:/d/x.md': 'x' });
     const { ctx, routes } = createMockContext(fs, { connection });
     apply(ctx);

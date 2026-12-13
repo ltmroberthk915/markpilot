@@ -4084,6 +4084,7 @@ function layoutClamp(value, lo, hi) {
  * 所以写设置时把布局三字段同步回旧键 —— 两边永远一致，用户之前的配置也不会丢。
  */
 const SETTINGS_KEY = "dsh.markpilot.settings.v1";
+const PASSIVE_OPEN_MODES = ["workbench", "sidebar", "overlay", "native"];
 const SETTINGS_CHANGED_EVENT = "dsh-markdown-editor-typora:settings-changed";
 function readAppearance() {
   var storage = null;
@@ -4212,7 +4213,7 @@ function readSettings(storage) {
     if (["recent", "files", "blank"].includes(s.workspaceOpenMode)) out.workspaceOpenMode=s.workspaceOpenMode;
     if (["files", "blank"].includes(s.workspaceEmptyMode)) out.workspaceEmptyMode=s.workspaceEmptyMode;
     if (["follow", "keep"].includes(s.workspaceSwitchMode)) out.workspaceSwitchMode=s.workspaceSwitchMode;
-    if (["workbench", "overlay", "native"].includes(s.passiveOpenMode)) out.passiveOpenMode=s.passiveOpenMode;
+    if (PASSIVE_OPEN_MODES.includes(s.passiveOpenMode)) out.passiveOpenMode=s.passiveOpenMode;
     if (typeof s.docsTemplate === "string") out.docsTemplate = s.docsTemplate;
     if (typeof s.transparent === "boolean") out.transparent = s.transparent;
     if (typeof s.compactChrome === "boolean") out.compactChrome = s.compactChrome;
@@ -4248,7 +4249,7 @@ function writeSettings(storage, patch) {
   if (!["recent", "files", "blank"].includes(next.workspaceOpenMode)) next.workspaceOpenMode="recent";
   if (!["files", "blank"].includes(next.workspaceEmptyMode)) next.workspaceEmptyMode="files";
   if (!["follow", "keep"].includes(next.workspaceSwitchMode)) next.workspaceSwitchMode="follow";
-  if (!["workbench", "overlay", "native"].includes(next.passiveOpenMode)) next.passiveOpenMode="workbench";
+  if (!PASSIVE_OPEN_MODES.includes(next.passiveOpenMode)) next.passiveOpenMode="workbench";
   if (typeof next.docsFolder !== "string") next.docsFolder = "";
   if (typeof next.docsTemplate !== "string") next.docsTemplate = SETTINGS_DEFAULTS.docsTemplate;
   next.transparent = next.transparent !== false;
@@ -4310,9 +4311,15 @@ function migrateLayoutDefaults(storage) {
   } catch (e) { return false; }
 }
 
-/** 会话根：data-phase 里排除输入框，按 active > hero > 其它 排序取第一。 */
+// DSH 0.3 的主会话和嵌入式会话共享 ConversationContent。
+// 用 variant 区分两者，避免依赖插槽嵌套层数和宿主生成的类名。
+const MAIN_CONVERSATION_CONTENT = '[data-conversation-content][data-conversation-variant="main"]';
+
+/** 优先从主会话确定根节点，旧宿主按 active > hero > 其它 排序。 */
 function findConversationRoot(doc) {
   if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  var mainRoot = doc.querySelector?.(MAIN_CONVERSATION_CONTENT)?.closest?.("[data-phase]");
+  if (mainRoot) return mainRoot;
   var all;
   try { all = doc.querySelectorAll("[data-phase]"); } catch (e) { return null; }
   var best = null;
@@ -4341,6 +4348,11 @@ function findConversationBody(root) {
   if (!root) return null;
   try {
     if (typeof root.querySelector === "function") {
+      var main = root.querySelector(MAIN_CONVERSATION_CONTENT);
+      if (main) return main;
+      // DSH 0.3 工厂插槽本身没有布局框。异步挂载期间保留观察器，
+      // 不把宽度写到空壳、嵌入会话或标题栏上。
+      if (root.querySelector(':scope > [data-slot-factory="conversation.content"]')) return null;
       var byAttr = root.querySelector(":scope > [data-conversation-content]");
       if (byAttr) return byAttr;
     }
@@ -4375,7 +4387,7 @@ function resolveAnchor(root) {
   var first = root.children[0];
   var second = root.children[1];
   var header = (second && first) ? visibleHeaderIn(first) : null;
-  return { header: header, viewArea: second || first || null };
+  return { header: header, viewArea: findConversationBody(root) };
 }
 
 /**
@@ -5015,7 +5027,7 @@ function createLayoutEngine(options) {
     if (writeStyle(body, LAYOUT_WIDTH_VAR, geo.chatW + "px")) state.writes += 1;
 
     // ② 挤压：照抄 dsh-worktable 的「会话内容区 margin」契约（split.tsx applyMargin）。
-    //    gap = 列宽 − 对话宽，只写 viewArea（children[1]）的 margin-left/right；
+    //    gap = 列宽 − 对话宽，只写实际会话内容区的 margin-left/right；
     //    绝不碰会话根的 padding / 宽高 —— 宿主重渲染或换列宽时不会残留错值。
     if (writeStyle(body, "margin-left", geo.marginLeft)) state.writes += 1;
     if (writeStyle(body, "margin-right", geo.marginRight)) state.writes += 1;
@@ -5109,7 +5121,10 @@ function createLayoutEngine(options) {
     // 首页的 composer 也在内容区里。挤压成功后它应落在对话列；若宿主没有
     // 跟着移动，就绝不让编辑器盖住输入框（宁可收起并交还宿主排版）。
     var composerEl = null;
-    try { composerEl = doc.querySelector("[data-composer-card]") || doc.querySelector("[data-composer-input]"); } catch (eC) { composerEl = null; }
+    try {
+      composerEl = body.querySelector?.("[data-composer-card]") || body.querySelector?.("[data-composer-input]")
+        || doc.querySelector("[data-composer-card]") || doc.querySelector("[data-composer-input]");
+    } catch (eC) { composerEl = null; }
     state.composerCard = composerEl && composerEl !== root && !composerEl.contains?.(body) ? composerEl : null;
     var composerRect = composerEl ? readRect(composerEl) : null;
     var stageRect = {
@@ -5394,7 +5409,7 @@ function createLayoutEngine(options) {
           lastRun = now;
           tick();
         });
-        state.mo.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-phase", "data-conversation-content"] });
+        state.mo.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-phase", "data-conversation-content", "data-conversation-variant"] });
       } catch (e) { onWarn("layout: MutationObserver 挂载失败", e); }
       var tick = function () {
         if (!state.active) return;
@@ -5671,7 +5686,7 @@ function waitForConversationRoot(engine, options) {
 
   function tryActivate() {
     if (stopped) return true;
-    if (!findConversationRoot(doc)) return false;
+    if (!findConversationBody(findConversationRoot(doc))) return false;
     stop();
     if (engine.apply()) engine.observe();
     return true;
@@ -5679,7 +5694,7 @@ function waitForConversationRoot(engine, options) {
 
   try {
     observer = new MO(function () { tryActivate(); });
-    observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-phase"] });
+    observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-phase", "data-conversation-content", "data-conversation-variant"] });
   } catch (e) {
     return null;
   }
@@ -7362,18 +7377,9 @@ const __test = {
       var name = tab.title || (tab.contentId ? String(tab.contentId).split("/").pop() : "文档");
       var shown = props.shown === true;
       var reopen = function () {
-        try {
-          if (workbenchParked) {
-            if (remoteIdeOpen) return;
-            setWorkbenchParked(false);
-            var entry = workbenchEntryOfNative(tab, props.sessionId);
-            if (entry && readSettings(window.localStorage).passiveOpenMode === "workbench") {
-              void chooseWorkbenchDoc(entry);
-              return;
-            }
-          }
-          publishOverlayDoc({ tab: tab, sessionId: props.sessionId, inputActions: props.inputActions, explicit: true });
-        } catch (e) { /* 忽略 */ }
+        if (remoteIdeOpen) return;
+        if (workbenchParked) setWorkbenchParked(false);
+        props.onReopen?.();
       };
       return h("div", {
         style: { padding: 18, display: "flex", flexDirection: "column", gap: 8, fontSize: 12, lineHeight: 1.6, color: "var(--dsw-alias-label-secondary, #9aa4b2)" },
@@ -7749,17 +7755,18 @@ const __test = {
     function workspaceLeaveBlocker() {
       var name = "";
       for (var entry of openDocs.values()) {
-        if (entry && entry.path) { name = String(entry.basename || entry.path); break; }
+        if (entry && entry.path && editorLeaveGuards.has(entry.token)) { name = String(entry.basename || entry.path); break; }
       }
       var target = name ? "「" + name + "」" : "当前文档";
       return target + "尚未安全留存，已保持原样、未切换。可按 Ctrl+S 保存后再试。";
     }
     /** 原契约：成功返回复核函数，失败返回 null（由调用方用 workspaceMessage 说明原因）。 */
-    async function prepareWorkspaceLeave(refusal) {
+    async function prepareWorkspaceLeave(refusal, current = () => true) {
       var leases=[];
       lastLeaveRetention = null;   // 每次离开重新判定，绝不沿用上一次的回执
       for (var guard of editorLeaveGuards.values()) {
         var lease=await guard();
+        if (!current()) return null;
         if (!lease) {
           var message = workspaceLeaveBlocker();
           workspaceMessage(refusal ? (refusal + " " + message) : message);
@@ -7852,12 +7859,37 @@ const __test = {
       if (!path) return null;
       return { path: path, name: basenameOf(path) };
     }
-    async function chooseWorkbenchDoc(entry) {
+    // 新宿主由布局服务裁决前台导航。旧版和自动恢复只观察面板与本地意图；
+    // 过期的请求不能提交界面，也不能中断保存、草稿留存或已经发出的创建操作。
+    function navigationLayout() {
+      try { return docsCtx?.get?.("layout"); } catch { return null; }
+    }
+
+    function beginDocumentNavigation(context, {auto = false, valid} = {}) {
+      const layout = navigationLayout();
+      const intent = ++workspaceIntent;
+      const signal = auto ? undefined : layout?.beginNavigation?.();
+      const current = () => {
+        if (intent !== workspaceIntent || signal?.aborted || workbenchParked) return false;
+        if (layout?.panelInfo?.getSnapshot?.()?.activePanelId != null) return false;
+        const now = workspaceContext();
+        return now.sessionId === context.sessionId && now.key === context.key && (!valid || valid());
+      };
+      return { current, signal };
+    }
+
+    async function chooseWorkbenchDoc(entry, options = {}) {
       if (workbenchParked) return false;
-      var intent=++workspaceIntent;
+      const {current} = options.navigation || beginDocumentNavigation(workspaceContext(), options);
+      if (!current()) return false;
+      const owner = editorSurfaces.get(surfaceKey(entry.sessionId, entry.path));
+      if (owner?.sidebar) {
+        if (!options.auto) showExistingEditor(owner);
+        return false;
+      }
       var previous = retainedSceneOfCurrent();
-      var check=await prepareWorkspaceLeave();
-      if (!check || intent!==workspaceIntent || !check()) return false;
+      var check = await prepareWorkspaceLeave(undefined, current);
+      if (!check || !current() || !check()) return false;
       // 换成同一份文件不提示（列表里点当前行）。
       if (previous && entry && entry.path && workspaceKey(previous.path) === workspaceKey(entry.path)) previous = null;
       workbenchDoc=entry; workspaceNotice=""; docsModeOn=true; clearClosedOverlayKeys();
@@ -7868,8 +7900,9 @@ const __test = {
       if (workbenchParked) return;
       const context=workspaceContext(), key=docKeyOf(next.tab);
       if(next.sessionId!==context.sessionId || next.tab.signal?.aborted)return;
-      const intent=++workspaceIntent, check=await prepareWorkspaceLeave();
-      if(!check || !check() || intent!==workspaceIntent || workspaceContext().sessionId!==context.sessionId
+      const {current} = beginDocumentNavigation(context);
+      const check=await prepareWorkspaceLeave(undefined, current);
+      if(!check || !check() || !current()
         || next.tab.signal?.aborted || docKeyOf(overlayDoc?.tab)!==key
         || !overlayDocs.get(key)?.visible || overlayDocs.get(key)?.tab.navigation?.revision!==next.tab.navigation?.revision)return;
       docsModeOn=false;workspaceNotice="";enableWorkbench();bumpOverlay();
@@ -7888,26 +7921,27 @@ const __test = {
     async function openWorkspace(context, options) {
       var auto=!!(options && options.auto);
       if (workbenchParked) return;
-      var intent=++workspaceIntent, cfg=readSettings(window.localStorage);
+      var cfg=readSettings(window.localStorage);
       // 自动恢复（切会话/切目录）必须尊重显式关闭；显式点 Markdown 仍可打开工作台。
       if (auto && cfg.enabled !== true) return;
-      const current=()=>intent===workspaceIntent && workspaceContext().sessionId===context.sessionId && workspaceContext().key===context.key;
       if (!context.sessionId || !context.key) { if(!auto) workspaceMessage("请先选择有工作目录的会话。"); return; }
+      const {current, signal} = beginDocumentNavigation(context, {auto});
+      if (!current()) return;
       try {
         // 跟随模式收掉上一个目录的文档（编辑区回到原生布局），避免跨目录误编辑。
         const tuckAway=async()=>{
           if(!docsModeOn) return;
-          var leave=await prepareWorkspaceLeave("上一个工作目录的文档还没有安全留存，编辑区保持打开。");
+          var leave=await prepareWorkspaceLeave("上一个工作目录的文档还没有安全留存，编辑区保持打开。", current);
           if(current() && leave && leave()) closeDocsWorkbench();
         };
         // 这个工作目录上次是被 × 关掉的：会话再被点开时不弹回来。
-        if (auto && (cfg.passiveOpenMode === "native" || workspaceAutoOpenSuppressed(context.key))) { await tuckAway(); return; }
+        if (auto && (cfg.passiveOpenMode === "native" || cfg.passiveOpenMode === "sidebar" || workspaceAutoOpenSuppressed(context.key))) { await tuckAway(); return; }
         var mode=auto ? "recent" : cfg.workspaceOpenMode, entry=null;
         if (mode==="recent") {
           var pending=pendingWorkspaceDraft(context);
           if (pending && pending.draft?.id && workspaceKey(pending.draft.cwd)===context.key) entry=pending;
           else {
-            var result=await api("docs/recent",{op:"list",workspace:context.cwd});
+            var result=await api("docs/recent",{op:"list",workspace:context.cwd}, {signal});
             if (!current()) return;
             if (!result.ok) throw new Error(result.error?.message || "无法读取最近文档");
             var paths=result.value?.items || [];
@@ -7927,14 +7961,23 @@ const __test = {
             entry={path:path,address:absoluteFileAddress(path),workspace:context.cwd,sessionId:context.sessionId,draft:{id:id,cwd:context.cwd}};
           }
         }
-        var check=await prepareWorkspaceLeave();
+        const owner = entry && editorSurfaces.get(surfaceKey(entry.sessionId, entry.path));
+        if (owner?.sidebar) {
+          if (!auto) showExistingEditor(owner);
+          return;
+        }
+        var check=await prepareWorkspaceLeave(undefined, current);
         if (!current() || !check || !check()) return;
         if (mode==="files") {
           var sr=hostSidebarRight || docsCtx?.get?.("sidebarRight"), opened=false;
+          const expandForPicker = sr?.isExpanded?.() === false;
           for (var n=0;n<8 && current();n++) {
             try {
               var target=sr?.commandTarget?.(null);
-              if (target?.sessionId===context.sessionId && typeof sr.openTabFromTarget==="function") { sr.openTabFromTarget("files",target); opened=true; }
+              if (target?.sessionId===context.sessionId && typeof sr.openTabFromTarget==="function") {
+                if (sr.isTargetCurrent?.(target) === false || !current() || !check()) return;
+                sr.openTabFromTarget("files",target); opened=true;
+              }
               else if (!sr?.commandTarget && sr?.openTab) { sr.openTab("files"); opened=true; }
               if (opened) break;
             } catch(e) { if(n===7) throw e; }
@@ -7945,7 +7988,7 @@ const __test = {
             closeDocsWorkbench();
             setWorkspaceAutoOpenSuppressed(context.key,false);
             if (!auto) {
-              manualFilePicker = { sessionId: context.sessionId, intent: workspaceIntent };
+              manualFilePicker = { sessionId: context.sessionId, intent: workspaceIntent, expandForPicker };
             }
           }
           return;
@@ -7985,15 +8028,30 @@ const __test = {
       var m = t.match(/^(?:[A-Za-z]:[\\/]|\\\\)[^<>|?*\r\n]+\.(?:md|markdown)$/i);
       return m ? m[0] : "";
     }
+    function revealSidebarFile(address, sessionId, existing = false) {
+      const sr = hostSidebarRight || docsCtx?.get?.("sidebarRight");
+      if (!sr?.openResource || !sessionId || workspaceContext().sessionId !== sessionId) return false;
+      if (sr.mounted?.getSnapshot && sr.mounted.getSnapshot() !== sessionId) return false;
+      sr.openResource(address, existing ? { kind: TAB_KIND } : { kind: TAB_KIND, destination: "sidebar" });
+      return true;
+    }
+
     function openLocalDoc(path) {
       try {
         if (!path || !layoutEnabled()) return false;
-        if (readSettings(window.localStorage).passiveOpenMode === "native") return false;
+        const mode = readSettings(window.localStorage).passiveOpenMode;
+        if (mode === "native" || remoteIdeOpen) return false;
         if (workbenchParked) {
           if (document.querySelector("[data-rw-ide-shell]")) return false;
           setWorkbenchParked(false);
         }
         var wctx = workspaceContext();
+        if (mode === "sidebar") {
+          const navigation = beginDocumentNavigation(wctx);
+          if (!navigation.current()) return false;
+          const owner = existingEditor(wctx.sessionId, path);
+          return owner ? showExistingEditor(owner) : revealSidebarFile(absoluteFileAddress(path), wctx.sessionId);
+        }
         void chooseWorkbenchDoc({ path: path, address: absoluteFileAddress(path), workspace: wctx.cwd || "", sessionId: wctx.sessionId || "" });
         return true;
       } catch (e) { return false; }
@@ -8020,16 +8078,23 @@ const __test = {
           } else {
             var fileButton = target.closest?.('li[data-files-entry="file"][data-files-path] > div > button');
             if (!fileButton) return;
+            const picker = manualFilePicker;
             manualFilePicker = null;
             var relative = fileButton.closest("li[data-files-path]").getAttribute("data-files-path");
             if (!/\.(md|markdown)$/i.test(relative)) return;
             var filePath = absolutePath(relative.replace(/\\/g, "/"), tree.getAttribute("data-files-root"));
             manualNarrowLayout = true;
             narrowIdeToggle = document.querySelector?.("[data-rw-ide-toggle]:enabled");
-            // At desktop width keep the host file action and its tab. The
-            // explicit selection still owns the editor when the window narrows.
-            if (window.innerWidth >= 1024 && readSettings(window.localStorage).passiveOpenMode !== "native") return;
-            void chooseWorkbenchDoc({ path: filePath, address: absoluteFileAddress(filePath), workspace: context.cwd, sessionId: context.sessionId });
+            const mode = readSettings(window.localStorage).passiveOpenMode;
+            // 只收回由 Markdown 临时展开的文件选择器。原本打开的文件树、浮窗和其他分栏保持原状。
+            if (mode === "sidebar" || (window.innerWidth >= 1024 && mode === "overlay")) return;
+            const sr = hostSidebarRight;
+            const pickerTarget = sr?.commandTarget?.(fileButton);
+            const entry = {path:filePath, address:absoluteFileAddress(filePath), workspace:context.cwd, sessionId:context.sessionId};
+            void chooseWorkbenchDoc(entry, {valid:() => !pickerTarget || sr.isTargetCurrent?.(pickerTarget) !== false}).then(opened => {
+              if (opened && picker.expandForPicker && pickerTarget?.host !== "float" && sr?.isExpanded?.() &&
+                  sr.active?.()?.kind === "files" && (!pickerTarget || sr.isTargetCurrent?.(pickerTarget) !== false)) sr.toggleExpanded?.();
+            });
             ev.preventDefault();
             ev.stopImmediatePropagation();
             return;
@@ -8235,6 +8300,16 @@ const __test = {
 
     function installWorkspaceNavigation(ctx) {
       var stops=[], disposed=false, queued=false, previous=null;
+      // 侧栏展开也更新 panelInfo。只在切换主面板时作废旧请求，离开再返回也算切换。
+      const panelStore = navigationLayout()?.panelInfo;
+      let panelId = panelStore?.getSnapshot?.()?.activePanelId;
+      const stopPanel = panelStore?.subscribe?.(() => {
+        const next = panelStore.getSnapshot().activePanelId;
+        if (next === panelId) return;
+        panelId = next;
+        ++workspaceIntent;
+        manualFilePicker = null;
+      });
       function observe() {
         if(disposed || queued)return; queued=true;
         Promise.resolve().then(()=>{
@@ -8245,10 +8320,12 @@ const __test = {
           if(now.sessionId===previous.sessionId){previous=now;return;}
           var changed=now.key!==previous.key; previous=now;
           ++workspaceIntent; bumpOverlay();
-          if(changed && readSettings(window.localStorage).workspaceSwitchMode!=="keep")void openWorkspace(now,{auto:true});
-          // 自动恢复没打开文档时（例如该目录被 × 记忆压住、或没有历史文档），
-          // 把宿主右栏已经打开的 md 标签接进中间，别让会话看起来「点了没反应」。
-          setTimeout(function(){ if(!disposed) adoptOpenNativeDocs(); }, 260);
+          const restore = changed && readSettings(window.localStorage).workspaceSwitchMode !== "keep"
+            ? openWorkspace(now, {auto:true}) : undefined;
+          const expected = workspaceIntent;
+          Promise.resolve(restore).then(() => {
+            if (!disposed && expected === workspaceIntent && workspaceContext().sessionId === now.sessionId) adoptOpenNativeDocs();
+          });
           setTimeout(function(){ try { if (typeof window.__mpReapplyHandles === "function") window.__mpReapplyHandles(); } catch (e) { /* 忽略 */ } }, 420);
         });
       }
@@ -8262,7 +8339,7 @@ const __test = {
       };
       if(ctx?.inject)ctx.inject(["uiWorkspace","sessions"],bind);
       else bind({uiWorkspace:ctx?.get?.("uiWorkspace"),sessions:ctx?.get?.("sessions")});
-      return ()=>{disposed=true;++workspaceIntent;for(var stop of stops)stop();};
+      return ()=>{disposed=true;++workspaceIntent;stopPanel?.();for(var stop of stops)stop();};
     }
 
     /** 让浮层舞台重画（docsMode 变化时用；沿用文档订阅通道）。 */
@@ -8501,11 +8578,13 @@ const __test = {
         writeSettings(window.localStorage, { docsListCollapsed: next });
       };
 
+      const createEpoch = React.useRef(0);
       var doCreate = function () {
         if (!folder) { setNotice("请先在「设置 → Markdown 编辑器」里填写目标文档文件夹。"); return; }
         if (!String(name).trim()) { setNotice("请先输入文件名。"); return; }
-        var intent=workspaceIntent, origin=context.key;
-        var current=()=>intent===workspaceIntent && workspaceContext().key===origin;
+        const navigation = beginDocumentNavigation(context);
+        const {current} = navigation;
+        const creation = ++createEpoch.current;
         setBusy(true); setNotice("");
         createDocViaHost(folder, String(name).trim(), String(settings.docsTemplate || ""))
           .then(function (res) {
@@ -8519,7 +8598,7 @@ const __test = {
             var value = (res && res.value) || {};
             var entry = { address: absoluteFileAddress(value.path || value.displayPath || ""), path: value.path || "" };
             setName("");
-            setActive(entry);
+            void chooseWorkbenchDoc({...entry, workspace:context.cwd, sessionId:context.sessionId}, {navigation});
             setNotice("已创建：" + String(value.displayPath || value.path || ""));
             loadRecents();
           })
@@ -8527,7 +8606,7 @@ const __test = {
             if(!current())return;
             setBusy(false);
             setNotice("新建失败：" + String((e && e.message) || e));
-          });
+          }).finally(() => { if (creation === createEpoch.current) setBusy(false); });
       };
 
       var sub = { color: "var(--dsw-alias-label-secondary, #9aa4b2)" };
@@ -8642,7 +8721,7 @@ const __test = {
         // ── 右：内嵌编辑器 ──
         h("div", { style: { flex: "1 1 auto", minWidth: 0, minHeight: 0, display: "flex" } },
           active
-            ? h(EditorTabBodyInner, {
+            ? h(EditorSurface, {
                 useTabInfo: function () { return { tab: { contentId: active.address, id: "dsh-markdown-editor-typora-docs", draft:active.draft, workspace:active.workspace } }; },
                 inWorkbench: true,
                 sessionId: active.sessionId || context.sessionId, workbenchCollapsed: collapsed,
@@ -8732,7 +8811,7 @@ const __test = {
           ["workspaceOpenMode","点击 Markdown 时","按当前会话的工作目录打开。",[["recent","最近打开的 Markdown"],["files","工作目录文件列表"],["blank","新空白 Markdown"]]],
           ["workspaceEmptyMode","没有最近文档时","独立于上方选项，仅在点击 Markdown、且该工作目录没有历史文档时生效；切换会话不会自动弹出。",[["files","工作目录文件列表"],["blank","新空白 Markdown"]]],
           ["workspaceSwitchMode","切换到其他工作目录","同一工作目录内切换会话始终保留当前文档。跨目录时只恢复该目录上次打开的文档；没有历史文档就收起编辑区，需点 Markdown 才按上方规则打开。",[["follow","恢复该目录上次的文档"],["keep","保持当前文档"]]],
-          ["passiveOpenMode","被动打开的文档","适用于文件链接和会话恢复。选择仅手动打开后，可随时从左栏打开 Markdown 工作台。",[["workbench","与点 Markdown 相同"],["overlay","全宽浮层（仅右上角关闭）"],["native","保留宿主侧栏，仅手动打开工作台"]]]
+          ["passiveOpenMode","被动打开的文档","适用于新打开的文件链接和文件树标签。左栏 Markdown 仍打开左编右聊工作台。",[["workbench","与点 Markdown 相同"],["sidebar","在右栏用 MarkPilot 编辑"],["overlay","全宽浮层（仅右上角关闭）"],["native","保留宿主侧栏，仅手动打开工作台"]]]
         ].map(([key,label,hint,choices])=>h(SettingsField,{key,label,hint},h("select",{value:settings[key],style:settingsInputStyle({}),onChange:e=>save({[key]:e.target.value})},...choices.map(([value,label])=>h("option",{key:value,value},label))))),
         h("div", { style: group }, "文档"),
         h(SettingsField, {
@@ -8835,6 +8914,68 @@ const __test = {
       );
     }
 
+    // 路径可能来自 session 或 absolute 两种地址。只让一个表面挂载可写 iframe；
+    // 隐藏的原生标签仍持有编辑器，其选区、撤销栈和未保存正文都留在原地。
+    const editorSurfaces = new Map();
+    function surfaceKey(sessionId, path) {
+      return sessionId + "\n" + workspaceKey(path);
+    }
+    function existingEditor(sessionId, path) {
+      const sameSession = editorSurfaces.get(surfaceKey(sessionId, path));
+      if (sameSession) return sameSession;
+      // 同目录换会话时，工作台仍显示之前的文档。只复用该工作台，不切到后台会话的右栏。
+      if (docsModeOn && !workbenchParked && workbenchDoc?.sessionId &&
+          workspaceKey(workbenchDoc.path) === workspaceKey(path)) {
+        const retained = editorSurfaces.get(surfaceKey(workbenchDoc.sessionId, path));
+        if (retained && !retained.sidebar) return retained;
+      }
+      return null;
+    }
+    function showExistingEditor(owner) {
+      if (owner.sidebar) return revealSidebarFile(owner.address, owner.sessionId, true);
+      const editor = document.getElementById("mp-stage")?.querySelector("iframe")?.contentDocument?.querySelector(".cm-content");
+      editor?.focus({preventScroll:true});
+      return !!editor;
+    }
+    function EditorSurface(props) {
+      const tab = props.useTabInfo().tab;
+      const [initialSession] = React.useState(() => workspaceContext().sessionId);
+      const sessionId = props.sessionId || initialSession;
+      const entry = React.useMemo(() => workbenchEntryOfNative(tab, sessionId), [tab.contentId, sessionId]);
+      const key = entry && surfaceKey(entry.sessionId, entry.path);
+      const [owned, setOwned] = React.useState(null);
+      const [retry, setRetry] = React.useState(0);
+      React.useEffect(() => {
+        if (!key) return;
+        const existing = existingEditor(entry.sessionId, entry.path);
+        if (existing) {
+          const released = () => setRetry(n => n + 1);
+          existing.waiting.add(released);
+          setOwned(null);
+          return () => existing.waiting.delete(released);
+        }
+        const owner = {sidebar:!!props.nativeSidebar, address:tab.contentId, sessionId:entry.sessionId, waiting:new Set()};
+        editorSurfaces.set(key, owner);
+        setOwned(key);
+        return () => {
+          if (editorSurfaces.get(key) !== owner) return;
+          editorSurfaces.delete(key);
+          owner.waiting.forEach(notify => notify());
+        };
+      }, [key, retry, props.nativeSidebar, tab.contentId]);
+      if (key && owned !== key) {
+        const owner = existingEditor(entry.sessionId, entry.path);
+        if (!owner) return null;
+        return React.createElement("div", {style:emptyStyle, "data-mp-existing-editor":""},
+          React.createElement("button", {type:"button", onClick:() => {
+            const current = existingEditor(entry.sessionId, entry.path);
+            if (current) showExistingEditor(current);
+            else setRetry(n => n + 1);
+          }}, owner.sidebar ? "前往已打开的右栏文档" : "前往已打开的工作台文档"));
+      }
+      return React.createElement(EditorTabBodyInner, {...props, sessionId, useTabInfo:() => ({tab})});
+    }
+
     function EditorTabBody(props) {
       if (!React) return null;
       // 设置开关立即生效：同一个已经打开的 md 标签在 enabled 翻转后重渲染，
@@ -8842,7 +8983,7 @@ const __test = {
       // 不需要用户关闭再打开文档。
       // A routing preference applies to future opens. Changing it must not
       // remount an existing draft in a second editor while its stage is alive.
-      var [manualOnly] = React.useState(function () { return readSettings(window.localStorage).passiveOpenMode === "native"; });
+      const [mode] = React.useState(() => readSettings(window.localStorage).passiveOpenMode);
       var enabledState = React.useState(function () { return layoutEnabled(); });
       var enabled = enabledState[0], setEnabled = enabledState[1];
       React.useEffect(function () {
@@ -8852,8 +8993,10 @@ const __test = {
         return React.createElement("div", { style: emptyStyle }, "dsh-markdown-editor-typora: useTabInfo unavailable");
       }
       // 布局关闭 ⇒ 旧行为（iframe 仍在这里）
-      if (!enabled || manualOnly) return React.createElement(EditorTabBodyInner, props);
-      return React.createElement(EditorTabRedirect, props);
+      if (!enabled || mode === "native" || mode === "sidebar") {
+        return React.createElement(EditorSurface, {...props, nativeSidebar:true});
+      }
+      return React.createElement(EditorTabRedirect, {...props, mode});
     }
 
     /** 诊断开关：localStorage 里 dsh.markpilot.debug = "1" 时才写，正常安装不落盘。 */
@@ -8887,137 +9030,128 @@ const __test = {
       return { path: path, address: absoluteFileAddress(path), workspace: cwd, sessionId: sid };
     }
 
-    /** 被动打开的 .md（文件链接 / 切会话恢复）接进工作台；受「被动打开」设置与关闭记忆约束。 */
-    function routePassiveNativeDoc(tab, sessionId, force) {
-      try {
-        if (workbenchParked) return false;
-        if (!layoutEnabled()) return false;
-        if (readSettings(window.localStorage).passiveOpenMode !== "workbench") return false;
-        var key = docKeyOf(tab);
-        if (!force && (!key || !overlayDocs.has(key))) return false;   // 未公布，或已被用户显式关闭
-        var entry = workbenchEntryOfNative(tab, sessionId);
-        if (!entry) return false;
-        if (docsModeOn && workbenchDoc && workspaceKey(workbenchDoc.path) === workspaceKey(entry.path)) return "same";
-        void chooseWorkbenchDoc(entry);
-        return true;
-      } catch (e) { return false; }
+    /** 恢复只接管当前会话可见的文档。显式导航由宿主版本号区分。 */
+    function routePassiveNativeDoc(tab, sessionId, force, target) {
+      if (workbenchParked || !layoutEnabled() || tab?.signal?.aborted || tab?.visible === false) return false;
+      if ((target?.mode || readSettings(window.localStorage).passiveOpenMode) !== "workbench") return false;
+      const context = workspaceContext(), entry = workbenchEntryOfNative(tab, sessionId);
+      if (!entry || !context.sessionId || entry.sessionId !== context.sessionId) return false;
+      if (!force && (workspaceAutoOpenSuppressed(context.key) || closedOverlayKeys.has(docKeyOf(tab)))) return false;
+      const same = () => docsModeOn && workbenchDoc?.sessionId === entry.sessionId &&
+        workspaceKey(workbenchDoc.path) === workspaceKey(entry.path);
+      if (!force && docsModeOn && !same()) return false;
+      const navigation = beginDocumentNavigation(context, {auto: !force, valid:target?.valid});
+      if (!navigation.current()) return false;
+      if (same()) { target?.committed(); return "same"; }
+      void chooseWorkbenchDoc(entry, {navigation}).then(ok => {
+        if (ok && navigation.current() && same()) target?.committed();
+      });
+      return true;
     }
 
-
-    /**
-     * 接管宿主已经打开 / 重启后恢复的 .md 标签：DSH 会先把上次的 md 标签恢复成自带预览，
-     * 那一步早于本插件注册 tab 类型，所以它们不会经过 EditorTabRedirect。这里从
-     * sidebarRight.openTabs 清单里找出来，接进文档工作台（与点 Markdown 一致的形态）。
-     * 只在「当前还没有编辑器开着」时接管，避免抢掉自动恢复已经打开的文档。
-     */
+    // openTabs 是跨会话的清单。新版只接管已展开且选中的预览，旧版才读取清单。
     function adoptOpenNativeDocs() {
+      if (workbenchParked || docsModeOn || !layoutEnabled() ||
+          readSettings(window.localStorage).passiveOpenMode !== "workbench") return false;
       try {
-        if (workbenchParked) return false;
-        if (!layoutEnabled()) return false;
-        if (readSettings(window.localStorage).passiveOpenMode !== "workbench") return false;
-        if (docsModeOn) return false;
-        var sr = hostSidebarRight || (docsCtx && typeof docsCtx.get === "function" ? docsCtx.get("sidebarRight") : null);
-        var store = sr && sr.openTabs;
-        if (!store || typeof store.getSnapshot !== "function") return false;
-        var list = store.getSnapshot();
-        if (!Array.isArray(list) || !list.length) return false;
-        var context = workspaceContext();
-        for (var item of list) {
-          if (!item || !item.contentId) continue;
-          if (typeof item.kind === "string" && item.kind.startsWith("dsh-remote/")) continue;
-          if (context.sessionId && item.sessionId && item.sessionId !== context.sessionId) continue;
-          if (item.kind === TAB_KIND) continue;                       // 已经是本插件的标签
-          var native = parseFileAddress(item.contentId);
-          if (!native || !/\.(md|markdown)$/i.test(String(native.path || ""))) continue;
-          var entry = workbenchEntryOfNative({ contentId: item.contentId }, item.sessionId || context.sessionId);
-          if (!entry) continue;
-          if (workspaceAutoOpenSuppressed(workspaceKey(entry.workspace || context.cwd))) continue;
-          if (workbenchDoc && workspaceKey(workbenchDoc.path) === workspaceKey(entry.path)) return false;
-          void chooseWorkbenchDoc(entry);
+        const sr = hostSidebarRight || docsCtx?.get?.("sidebarRight");
+        const context = workspaceContext();
+        if (!context.sessionId || !sr || sr.isExpanded?.() === false) return false;
+        if (sr.mounted?.getSnapshot && sr.mounted.getSnapshot() !== context.sessionId) return false;
+        const target = sr.commandTarget?.(null);
+        if (target && target.sessionId !== context.sessionId) return false;
+        const list = sr.active ? [sr.active()] : sr.openTabs?.getSnapshot?.();
+        if (!Array.isArray(list)) return false;
+        for (const item of list) {
+          if (!item?.contentId || item.visible === false || item.kind === TAB_KIND || item.kind?.startsWith("dsh-remote/")) continue;
+          if (item.sessionId && item.sessionId !== context.sessionId) continue;
+          if (target?.tabId && target.tabId !== (item.id || item.tabId)) continue;
+          const entry = workbenchEntryOfNative(item, context.sessionId);
+          if (!entry || entry.sessionId !== context.sessionId || !/\.(md|markdown)$/i.test(entry.path)) continue;
+          if (workspaceAutoOpenSuppressed(context.key) || workspaceKey(workbenchDoc?.path) === workspaceKey(entry.path)) continue;
+          const valid = () => sr.isExpanded?.() !== false && (!target || sr.isTargetCurrent?.(target) !== false)
+            && (!sr.active || sr.active()?.contentId === item.contentId);
+          if (!valid()) return false;
+          void chooseWorkbenchDoc(entry, {auto:true, valid});
           return true;
         }
-        return false;
-      } catch (e) { return false; }
+      } catch (e) { warnTabOnce("adopt", "reading the active sidebar tab failed", e); }
+      return false;
     }
 
-    /** 布局开启时：公布文档、渲染占位，把 iframe 让给浮层。
-     *  deps 里带上 visible：切到另一个 md tab 时本 tab 会变不可见，
-     *  必须重发布一次让活跃文档跟着切换。 */
-    function EditorTabRedirect(props) {
-      var tab = props.useTabInfo().tab;
-      var key = docKeyOf(tab);
-      var visible = !(tab && tab.visible === false);
-      var navigation = tab?.navigation?.revision;
-      // 关掉右栏里这个重复标签：tab.actions 是宿主 Tab 域绑定到它自己会话的公开动作，
-      // props.actions 是旧契约的兜底。
-      var sidebarTabClosed = false;
-      var closeThisSidebarTab = function () {
-        if (sidebarTabClosed || workbenchParked) return;
-        sidebarTabClosed = true;
-        try {
-          // 必须用渲染期抓到的 tab 记录：hook 不能在回调里调用（React #321）。
-          var actions = (tab && tab.actions) || props.actions;
-          var viaTab = !!(tab && tab.actions && typeof tab.actions.close === "function");
-          var viaProps = !!(props.actions && typeof props.actions.close === "function");
-          if (actions && typeof actions.close === "function") {
-            actions.close();
-            tabDiag({ where: "closed", viaTab: viaTab, viaProps: viaProps });
-          } else {
-            sidebarTabClosed = false;
-            tabDiag({ where: "no-close-action", viaTab: viaTab, viaProps: viaProps, tabKeys: tab ? Object.keys(tab).slice(0, 24) : null });
-          }
-        } catch (e) { sidebarTabClosed = false; tabDiag({ where: "close-throw", message: String(e && e.message || e) }); warnTabOnce("close", "closing the duplicate sidebar tab failed", e); }
+    function watchNativeSidebar(sr) {
+      hostSidebarRight = sr;
+      let stopped = false;
+      const observe = () => {
+        const intent = workspaceIntent;
+        Promise.resolve().then(() => {
+          if (!stopped && intent === workspaceIntent && hostSidebarRight === sr) adoptOpenNativeDocs();
+        });
       };
-      var previousNavigation = React.useRef({key,signal:tab?.signal,revision:navigation});
-      var rerender = React.useState(0)[1];
-      React.useEffect(function () {
-        // 这个标签自己的文档已经在中间工作台里时，它只是重复的占位：关掉它。
-        // 覆盖「打开过一次后残留在右栏的旧标签」，也覆盖工作台切换文档后的收敛。
-        var closeIfDuplicate = function () {
-          try {
-            if (!docsModeOn || !workbenchDoc || !workbenchDoc.path) return;
-            var native = parseFileAddress(tab && tab.contentId);
-            if (!native) return;
-            var path = absolutePath(native.path, currentCwd(native.sessionId || props.sessionId));
-            if (!path || workspaceKey(path) !== workspaceKey(workbenchDoc.path)) return;
-            closeThisSidebarTab();
-          } catch (e) { /* 忽略 */ }
+      const stops = [sr?.mounted, sr?.openTabs].map(store => store?.subscribe?.(observe));
+      observe();
+      return () => {
+        stopped = true;
+        for (const stop of stops) stop?.();
+        if (hostSidebarRight === sr) hostSidebarRight = null;
+      };
+    }
+
+    // useTabInfo 提供标签的可见性、生命周期和导航版本。每次切换都释放旧回调，
+    // 只有目标仍然可见、工作台确认切换后才允许关掉这一个重复标签。
+    function EditorTabRedirect(props) {
+      const tab = props.useTabInfo().tab;
+      const key = docKeyOf(tab);
+      const visible = tab?.visible !== false;
+      const revision = tab?.navigation?.revision;
+      const sessionId = props.sessionId || parseFileAddress(tab?.contentId)?.sessionId || workspaceContext().sessionId;
+      const mode = props.mode || readSettings(window.localStorage).passiveOpenMode;
+      const previous = React.useRef(null);
+      const reopen = React.useRef(null);
+      const rerender = React.useState(0)[1];
+      React.useEffect(() => subscribeOverlayDoc(() => rerender(n => n + 1)), []);
+      React.useEffect(() => {
+        let disposed = false;
+        const signal = tab?.signal;
+        const before = previous.current;
+        const explicit = revision > 0 && (!before || before.signal !== signal || before.key !== key || revision > before.revision);
+        previous.current = {key, signal, revision};
+        const valid = () => !disposed && visible && !signal?.aborted && !workbenchParked &&
+          tab?.navigation?.revision === revision && workspaceContext().sessionId === sessionId;
+        const route = force => {
+          if (!valid()) return;
+          if (mode === "overlay") {
+            publishOverlayDoc({tab, sessionId, inputActions:props.inputActions, explicit:force});
+            return;
+          }
+          const committed = () => {
+            if (!valid()) return;
+            const actions = typeof tab.actions?.close === "function" ? tab.actions : props.actions;
+            try {
+              actions?.close?.();
+              tabDiag({where:"closed", revision, viaTab:actions === tab.actions});
+            }
+            catch (e) { warnTabOnce("close", "closing the duplicate sidebar tab failed", e); }
+          };
+          routePassiveNativeDoc(tab, sessionId, force, {mode, valid, committed});
         };
-        var off = subscribeOverlayDoc(function () { rerender(function (n) { return n + 1; }); closeIfDuplicate(); });
-        closeIfDuplicate();
-        return off;
-      }, []);
-      React.useEffect(function () {
-        var previous=previousNavigation.current;
-        var explicit=previous.key===key && previous.signal===tab?.signal && navigation>previous.revision;
-        previousNavigation.current={key,signal:tab?.signal,revision:navigation};
-        publishOverlayDoc({ tab: tab, sessionId: props.sessionId, inputActions: props.inputActions, explicit:explicit });
-        try {
-          var diagTab = tab || {};
-          tabDiag({ where: "effect", explicit: explicit, visible: visible, docsModeOn: docsModeOn,
-            contentId: String(diagTab.contentId || "").slice(0, 140), tabKeys: Object.keys(diagTab).slice(0, 24),
-            hasTabClose: !!(diagTab.actions && typeof diagTab.actions.close === "function"),
-            hasPropClose: !!(props.actions && typeof props.actions.close === "function") });
-        } catch (eDiag) { /* 忽略 */ }
-        // 文档一律进中间工作台：对话里的文件链接、会话恢复的标签、以及用户在右栏显式导航，
-        // 都接进工作台；随后把这个重复的右栏标签关掉（右栏只剩它时宿主会把右栏一起收起）。
-        // 设置里选「全宽浮层」时保持旧行为（只有右上角关闭按钮）。
-        if (visible) {
-          var routed = routePassiveNativeDoc(tab, props.sessionId, explicit);
-          var routedRevision = foregroundRevision;
-          if (routed) setTimeout(function () {
-            if (routedRevision === foregroundRevision) closeThisSidebarTab();
-          }, explicit ? 140 : 320);
-        } else if (docKeyOf(tab) !== key) { /* noop */ }
-        return function () { unpublishOverlayDoc(tab); };
-      }, [key, visible, navigation]);
-      var shown = !docsModeOn && !!(overlayDoc && docKeyOf(overlayDoc.tab) === key);
-      if(docsModeOn && workbenchDoc?.path) {
-        var nativeFile=parseFileAddress(tab?.contentId);
-        if(nativeFile)shown=workspaceKey(absolutePath(nativeFile.path,currentCwd(nativeFile.sessionId || props.sessionId)))===workspaceKey(workbenchDoc.path);
-      }
+        reopen.current = () => route(true);
+        if (mode === "overlay" && !visible) publishOverlayDoc({tab, sessionId, inputActions:props.inputActions});
+        else route(explicit);
+        return () => {
+          disposed = true;
+          reopen.current = null;
+          if (mode === "overlay") unpublishOverlayDoc(tab);
+        };
+      }, [key, visible, revision, tab?.signal, sessionId, mode]);
+
+      const entry = workbenchEntryOfNative(tab, sessionId);
+      const shown = docsModeOn
+        ? !!entry && workspaceKey(entry.path) === workspaceKey(workbenchDoc?.path)
+        : !!overlayDoc && docKeyOf(overlayDoc.tab) === key;
       return React.createElement(EditorTabPlaceholder, {
-        tab: tab, shown: shown && !workbenchParked, sessionId: props.sessionId, inputActions: props.inputActions,
+        tab, shown: shown && !workbenchParked, sessionId, inputActions: props.inputActions,
+        onReopen: () => reopen.current?.(),
       });
     }
 
@@ -9041,11 +9175,12 @@ const __test = {
             mountLayout(docsCtx);
           }
         } catch (e0) { /* 忽略 */ }
-        selectMarkdownWorkspace();
         try {
           var lay = docsCtx && typeof docsCtx.get === "function" ? docsCtx.get("layout") : null;
           if (lay && typeof lay.selectPanel === "function") lay.selectPanel(null);
         } catch (e) { /* 忽略 */ }
+        // selectPanel(null) 也会中止旧导航，所以先回到会话，再发起文档导航。
+        selectMarkdownWorkspace();
         // 主区域切换是异步重挂载：在几个时间点各重算一次，确保挤压落到新根上。
         [0, 80, 260, 600].forEach(function (delay) {
           try {
@@ -9138,7 +9273,7 @@ const __test = {
           borderRadius: 0, overflow: "hidden",
           pointerEvents: "auto",
         },
-      }, narrowControls, closeBtn, h(EditorTabBodyInner, {
+      }, narrowControls, closeBtn, h(EditorSurface, {
         inWorkbench: true,
         useTabInfo: function () { return { tab: d.tab }; },
         sessionId: d.sessionId,
@@ -9310,12 +9445,16 @@ const __test = {
         });
         cleanups.push(() => saveStatus.dispose());
 
+        function forgetOwnedPath(path) {
+          const key = doc.sessionId + "\n" + path;
+          if (openDocs.get(key)?.token === doc.token) openDocs.delete(key);
+        }
         function refreshPath() {
           // A session cwd change never retargets an already owned document.
           if (!doc.opened && !doc.mirror && !doc.pendingApply) {
             const previousPath=doc.absPath;
             doc.absPath = absolutePath(parsed.path, currentCwd(doc.sessionId));
-            if(previousPath!==doc.absPath)openDocs.delete(doc.sessionId + "\n" + previousPath);
+            if (previousPath !== doc.absPath) forgetOwnedPath(previousPath);
           }
           doc.displayPath = doc.displayPath || doc.absPath;
           openDocs.set(doc.sessionId + "\n" + doc.absPath, {
@@ -9378,7 +9517,8 @@ const __test = {
             return slot.ts || Date.now();
           } catch (e) { return 0; }
         }
-        editorLeaveGuards.set(doc.token, async () => {
+        // keepMounted 的原生标签在切换工作台文档时不会卸载，留存与关闭由标签自己处理。
+        if (!props.nativeSidebar) editorLeaveGuards.set(doc.token, async () => {
           if (!alive()) return ()=>true;
           if (doc.saving || doc.composing || doc.pendingApply || doc.applyUnknown) return null;
           /* 无论脏净都先捕获一次现场（clean 也可能只是"移动了光标"——那正是要保住的场景）。
@@ -13009,7 +13149,7 @@ const __test = {
           // 先移除 message 监听再拉全文 = 永远拿不到回执（LOG-3.3.8 已知缺口）；这里留到 flush 结束。
           if (doc.closeUntil) setTimeout(() => { disposeMessage(); try { Promise.resolve(draftStore()?.release?.({path:doc.absPath,docToken:doc.token})).then(inspectStoreResult).catch(()=>{}); } catch(e){} }, FLUSH_WAIT_MS + 80);
           else disposeMessage();
-          openDocs.delete(doc.sessionId + "\n" + doc.absPath);
+          forgetOwnedPath(doc.absPath);
           if (st.doc === doc) st.doc = null;
           st.actions = {};
         };
@@ -13975,31 +14115,12 @@ const __test = {
       }
 
       docsCtx = ctx;
-      // sidebarRight 服务：get 优先，缺失时用 ctx.inject 等待就绪（tab 类型注册同款模式）。
+      // 跟随标签清单和已挂载会话的真实变化，不按启动时间猜测右栏何时就绪。
       try {
-        var directSr = get("sidebarRight");
-        if (directSr) hostSidebarRight = directSr;
-      } catch (e) { /* 忽略 */ }
-      if (!hostSidebarRight && typeof ctx.inject === "function") {
-        try {
-          ctx.inject(["sidebarRight"], (scope) => {
-            try { hostSidebarRight = scope.sidebarRight || (scope.get && scope.get("sidebarRight")) || null; }
-            catch (e) { /* 忽略 */ }
-          });
-        } catch (e) { /* 忽略 */ }
-      }
-
-      // ①-b 启动接管：DSH 会先把上次的 md 标签恢复成自带预览，那一步早于本插件注册 tab 类型，
-      //     这批标签不会经过 EditorTabRedirect。开机后分几个时间点扫一次 openTabs，把它们接进工作台。
-      try {
-        runEffect(() => {
-          var timers = [];
-          [0, 350, 1200, 3000, 6000].forEach(function (delay) {
-            timers.push(setTimeout(function () { adoptOpenNativeDocs(); }, delay));
-          });
-          return function () { for (var t of timers) clearTimeout(t); };
-        }, "dsh-markdown-editor-typora: adopt open documents");
-      } catch (e) { /* 忽略 */ }
+        const sr = get("sidebarRight");
+        if (sr) runEffect(() => watchNativeSidebar(sr), "dsh-markdown-editor-typora: sidebar navigation");
+        else ctx.inject?.(["sidebarRight"], scope => watchNativeSidebar(scope.sidebarRight || scope.get?.("sidebarRight")));
+      } catch (error) { warnTabOnce("sidebar", "subscribing to sidebar tabs failed", error); }
 
       // 诊断：哪些宿主服务在插件上下文里真的可达（决定 openResource 能不能用）。
       try {

@@ -28,10 +28,10 @@ import { createHost, createArticleService } from '../lib/index.js';
 
 const SILENT_LOG = { info() {}, warn() {} };
 /**
- * 本版本宿主形态：同一个 connection 服务**同时**有
+ * DSH 0.2 宿主形态：同一个 connection 服务**同时**有
  *   · `requestRejection` —— 路由入口的信任栅栏（既有端点与 article/* 共用）；
  *   · `admit`            —— 给出带 principal 的 peer（article/* 的连接身份）。
- * 真实 DSH 就是这样；只给 admit 会让路由先被栅栏 503 掉，测不到 article 层。
+ * DSH 0.3 则由 WebServer 在 handler 第三个参数中给出已验证的 Peer。
  */
 const makeAdmitConnection = (peerId = 'peer-A', principal = { kind: 'owner' }) => ({
   requestRejection: () => undefined,
@@ -150,7 +150,7 @@ function createFakeWechat() {
 }
 
 /** 一个 host + 真路由（HTTP）；services 表可中途替换（模拟会话/模型变化）。 */
-async function makeHost({ connection = makeAdmitConnection(), services: initial = {} } = {}) {
+async function makeHost({ connection = makeAdmitConnection(), services: initial = {}, routePeer } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'mp-article-'));
   const filePath = join(dir, 'doc.md');
   await writeFile(filePath, '# 标题\n\n正文第一段。\n\n另一段不该发给模型。\n', 'utf8');
@@ -163,7 +163,7 @@ async function makeHost({ connection = makeAdmitConnection(), services: initial 
     connectionProvider: () => services.get('connection'),
     getService: (name) => services.get(name),
   });
-  const server = http.createServer((req, res) => host.route.handler(req, res));
+  const server = http.createServer((req, res) => host.route.handler(req, res, routePeer?.()));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   const call = async (method, body, headers = {}) => {
@@ -583,6 +583,28 @@ test('A11 wx createDraft 前文档离开编辑器 ⇒ MP_WX_DOC_CHANGED 且不�
 });
 
 /* ═════════════════ A12/A13：路由与凭据 ═════════════════ */
+
+test('DSH 0.3 工作台复用路由 Peer；不同连接的同一文档不能共用绑定', async () => {
+  const owner = { id: 'owner-A', principal: { kind: 'owner' }, signal: new AbortController().signal };
+  let current = owner;
+  const env = await makeHost({
+    connection: { requestRejection: assert.fail, admit: assert.fail },
+    routePeer: () => current,
+  });
+  try {
+    await env.openDocument();
+    env.services.set('sessions', { get: () => ({ id: 'S1', header: { cwd: env.dir } }) });
+    const bound = await env.call('bind', { sessionId: 'S1', path: env.filePath, docToken: 't1' });
+    assert.equal(bound.json.ok, true, JSON.stringify(bound.json));
+    const body = { capability: bound.json.capability, docToken: 't1', peer: owner };
+    current = { ...owner, id: 'owner-B' };
+    assert.equal((await env.call('aiDiag', body)).json.code, 'MP_ARTICLE_UNBOUND');
+    current = owner;
+    assert.equal((await env.call('aiDiag', body)).json.ok, true);
+  } finally {
+    await env.done();
+  }
+});
 
 test('A12 未知方法 404 / 非 JSON 415 / 无连接身份 503', async () => {
   const env = await makeHost({ services: { sessions: { get: () => undefined } } });
