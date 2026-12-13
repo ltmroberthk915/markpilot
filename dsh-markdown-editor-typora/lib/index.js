@@ -1,5 +1,5 @@
 import { createProposalReview } from './proposal-review.js';
-// dsh-markdown-editor-typora 宿主半边（DSH 0.2.1 契约版）：
+// dsh-markdown-editor-typora 宿主半边（DSH 0.2 / 0.3）：
 //   renderer-cm6 静态路由 + 版本守卫编辑面 API（open/save/stat/edit）+ SSE watch + markdown 模型工具。
 //
 // 插件三件套形状（宿主 cordis loader 读的就是这个）：
@@ -12,8 +12,8 @@ import { createProposalReview } from './proposal-review.js';
 //   · 写成功后向所有 SSE 连接广播 version（客户端按 path 过滤 + 脏缓冲不覆盖）。
 //
 // 保留的既有不变量：
-//   1. 信任栅栏：只信 ctx.connection.requestRejection（fail-closed）。宿主缺该能力时
-//      插件一律 503 host-auth-unavailable，不再退回 loopback Host/Origin 放行。
+//   1. 只信 WebServer 传入的 owner Peer 或旧宿主的 requestRejection。
+//      两者都缺失时返回 503 host-auth-unavailable，不按 Host/Origin 自行放行。
 //   2. body 上限 64MB：含内联图的 Markdown 十几 MB 在真实用户里常见（8MB 曾把 8.13MB 文档拒之门外）。
 //   3. fs.watch 是 async（返回 close 函数）；不支持时降级为 2s 探测。旧实现把它当同步调用 ⇒
 //      unhandled rejection + watcher 泄漏。这里 await 捕获并幂等 close。
@@ -57,6 +57,8 @@ import { inspectMarkdownFile } from './markdown-inspection.js';
  * 这一层只做身份/绑定/取消，**不读文档、不碰凭据**；模型与微信两条实现各自在
  * ./selection-rewrite-model.js 与 ./wechat-draft.js（同伴维护，惰性载入）。 */
 import { createArticleService } from './article-service.js';
+import { hostRequestRejection } from './host-auth.js';
+export { hostAuthCapability } from './host-auth.js';
 /* 服务端 article/* 的构造器也导出：测试与宿主侧诊断需要直接建一份（不依赖路由）。 */
 export { createArticleService, ARTICLE_CODES, CAPABILITY_TTL_MS, CAPABILITY_LIMIT } from './article-service.js';
 import { fileURLToPath } from 'node:url';
@@ -494,7 +496,7 @@ export function resolveStaticTarget(rootDir, rawRelative) {
  *   ① 形态：只接受盘符绝对路径（D:/x/y.png）或 UNC（//server/share/y.png），
  *      拒空段 / 单点 / 双点 / NUL / 坏编码 —— 归一化不靠浏览器，自己逐段验；
  *   ② 扩展名：图片白名单之外一律不服务（本路由不是通用文件服务）；
- *   ③ 只在宿主鉴权栅栏之后（connection.requestRejection；缺能力即 503），且只读、只 GET/HEAD。
+ *   ③ 只在宿主鉴权通过之后，且只读、只 GET/HEAD。
  * 说明：该读面不强于既有 /api/open（它本来就能读任意路径文本）。 */
 
 /** 图片 MIME（本路由专用；比静态表窄，且不接受 fonts/wasm 之类）。 */
@@ -724,16 +726,6 @@ function textBlock(text) {
 
 function badRequest(message) {
   return { ok: false, error: { code: 'bad-request', message } };
-}
-
-/**
- * 宿主兼容性检测：`connection` 服务是否提供 `requestRejection` 能力。
- *
- * 这是文件 API 唯一的信任来源。宿主没有该能力时插件会 fail-closed（503），
- * 不再退回 loopback Host/Origin 判定 —— 那条兜底在认证缺失时等于跳过鉴权。
- */
-export function hostAuthCapability(connection) {
-  return typeof connection?.requestRejection === 'function';
 }
 
 /**
@@ -1269,8 +1261,16 @@ export function createHost(options = {}) {
     res.end(req.method === 'HEAD' ? undefined : data);
   }
 
+  /** 连接撤销时一并结束长连接，由原有的 close 处理器释放订阅。 */
+  function closeWithPeer(res, peer) {
+    if (!peer) return;
+    const stop = () => res.end();
+    peer.signal.addEventListener('abort', stop, { once: true });
+    res.once('close', () => peer.signal.removeEventListener('abort', stop));
+  }
+
   /** GET /dsh-markdown-editor-typora/api/watch?path=…：SSE 外部变更流；心跳 15s；close 幂等清理。 */
-  async function handleWatch(req, res, url) {
+  async function handleWatch(req, res, url, peer) {
     const path = url.searchParams.get('path') ?? '';
     if (!path) {
       sendJson(res, 400, badRequest('path is required'));
@@ -1283,7 +1283,9 @@ export function createHost(options = {}) {
       sendJson(res, 200, { ok: false, error: { code: errorCode(error), message: String(error?.message ?? error) } });
       return;
     }
-    if (res.headersSent) return;
+    if (res.headersSent || res.destroyed) return;
+    if (peer?.signal.aborted) return sendText(res, 403, 'forbidden');
+    closeWithPeer(res, peer);
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-store',
@@ -1321,11 +1323,12 @@ export function createHost(options = {}) {
     }).catch(() => { /* baseline 失败，下一次 tick 会补 */ });
   }
 
-  function handleEditProgress(req, res, url) {
+  function handleEditProgress(req, res, url, peer) {
     const sessionId = url.searchParams.get('sessionId');
     if (!sessionId || sessionId.length > 256) return sendJson(res, 400, badRequest('sessionId is required'));
     const isolation = hostInternals.editIsolation;
     if (!isolation) return sendJson(res, 503, badRequest('edit service unavailable'));
+    closeWithPeer(res, peer);
     res.writeHead(200, {'content-type':'text/event-stream; charset=utf-8', 'cache-control':'no-store',
       'x-content-type-options':'nosniff', 'connection':'keep-alive'});
     const stream = {res};
@@ -2392,42 +2395,17 @@ export function createHost(options = {}) {
     }
   }
 
-  /** 认证能力缺失时只告警一次；该宿主的全部请求都会 503，日志必须能定位。 */
+  /** 直到首次请求才能判断 WebServer 是否提供 Peer。 */
   let authCapabilityWarned = false;
   function warnAuthCapabilityMissing() {
     if (authCapabilityWarned) return;
     authCapabilityWarned = true;
     try {
-      log.warn?.('%s: host does not expose connection.requestRejection — file API fails closed (503 host-auth-unavailable); MarkPilot 1.3+ requires a host with connection authentication', name);
+      log.warn?.('%s: missing WebServer Peer and connection.requestRejection (503 host-auth-unavailable)', name);
     } catch { /* 日志失败不影响拒绝 */ }
   }
 
-  /**
-   * 信任栅栏（fail-closed）：只信宿主 connection.requestRejection。
-   *
-   * 缺 connection 服务或该能力 = 认证不可用 ⇒ 一律 503，不再退回 loopback
-   * Host/Origin 兜底放行（它在认证缺失时等于跳过鉴权）。1.3.0 起放弃对无该
-   * 能力旧宿主的兼容：宁可插件不可用，也不放行未认证的文件读写。
-   */
-  function fenceStatus(req) {
-    let connection;
-    try { connection = connectionProvider(); } catch { connection = undefined; }
-    if (!hostAuthCapability(connection)) {
-      warnAuthCapabilityMissing();
-      return { status: 503, code: 'host-auth-unavailable' };
-    }
-    let rejection;
-    try {
-      rejection = connection.requestRejection.call(connection, req);
-    } catch {
-      return { status: 403, code: 'forbidden' };
-    }
-    if (rejection === undefined) return undefined;
-    if (rejection === 401) return { status: 401, code: 'unauthorized' };
-    return { status: 403, code: 'forbidden' };
-  }
-
-  async function handleApiPost(req, res, url) {
+  async function handleApiPost(req, res, url, peer) {
     const endpoint = url.pathname.slice(API_PREFIX.length).replace(/\/+$/, '');
     if (!KNOWN_ENDPOINTS.has(endpoint)) {
       try { req.resume(); } catch { /* 已断 */ }
@@ -2457,6 +2435,7 @@ export function createHost(options = {}) {
       sendJson(res, 400, badRequest('body must be a JSON object'));
       return;
     }
+    if (peer?.signal.aborted) return sendJson(res, 403, { ok: false, error: { code: 'forbidden', message: 'forbidden' } });
     const result = await dispatch(endpoint, payload);
     sendJson(res, 200, result);
   }
@@ -2464,13 +2443,12 @@ export function createHost(options = {}) {
   /**
    * POST /dsh-markdown-editor-typora/api/article/<method>
    *
-   * 与既有端点同一鉴权栅栏（fenceStatus 在 route 入口已过），体上限与 content-type
+   * 与既有端点共用路由入口鉴权，体上限与 content-type
    * 规则也一致。方法名与 iframe 的 hostApi.invoke 逐字相同；成功/失败都以 HTTP 200
    * + 体内 {ok,...} 返回，客户端不从状态码猜语义。
-   * 传进来的 `req` 原样交给 article 服务：它要用 connection.admit 自己解析**连接身份**，
-   * 绝不采信 body 里的 owner/session/path 自证。
+   * 将宿主给出的 Peer 与请求体分开传递，旧宿主仍用 connection 解析身份。
    */
-  async function handleArticlePost(req, res, rawMethod) {
+  async function handleArticlePost(req, res, rawMethod, peer) {
     const method = decodeURIComponent(String(rawMethod || '')).replace(/\/+$/, '');
     if (!ARTICLE_METHODS.has(method)) {
       try { req.resume(); } catch { /* 已断 */ }
@@ -2509,7 +2487,7 @@ export function createHost(options = {}) {
     }
     let result;
     try {
-      result = await articleService.handle(method, payload, req);
+      result = await articleService.handle(method, payload, req, peer);
     } catch (error) {
       // handle() 自己已经兜住异常；这里只作最后一道，绝不让工作台看到 500。
       try { log.warn?.('%s: article/%s failed: %s', name, method, String(error?.message ?? error)); } catch { /* 忽略 */ }
@@ -2521,17 +2499,19 @@ export function createHost(options = {}) {
   const route = {
     kind: 'prefix',
     path: ROUTE_PREFIX,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       try {
-        const rejection = fenceStatus(req);
+        const rejection = hostRequestRejection(req, peer, connectionProvider);
         if (rejection !== undefined) {
+          if (rejection.status === 503) warnAuthCapabilityMissing();
           if (typeof req.url === 'string' && req.url.startsWith(API_PREFIX)) {
             sendJson(res, rejection.status, {
               ok: false,
               error: {
                 code: rejection.code,
                 message: rejection.status === 503
-                  ? 'host does not expose connection.requestRejection; MarkPilot 1.3+ requires a DSH host with connection authentication'
+                  ? 'DSH host authentication unavailable: missing WebServer Peer and connection.requestRejection'
                   : rejection.code,
               },
             });
@@ -2568,11 +2548,11 @@ export function createHost(options = {}) {
           return;
         }
         if (req.method === 'GET' && pathname === API_PREFIX + 'watch') {
-          await handleWatch(req, res, url);
+          await handleWatch(req, res, url, peer);
           return;
         }
         if (req.method === 'GET' && pathname === API_PREFIX + 'edit-progress') {
-          handleEditProgress(req, res, url);
+          handleEditProgress(req, res, url, peer);
           return;
         }
         if (isRead && pathname === API_PREFIX + 'diag') {
@@ -2580,11 +2560,11 @@ export function createHost(options = {}) {
           return;
         }
         if (req.method === 'POST' && pathname.startsWith(ARTICLE_PREFIX)) {
-          await handleArticlePost(req, res, pathname.slice(ARTICLE_PREFIX.length));
+          await handleArticlePost(req, res, pathname.slice(ARTICLE_PREFIX.length), peer);
           return;
         }
         if (req.method === 'POST' && pathname.startsWith(API_PREFIX)) {
-          await handleApiPost(req, res, url);
+          await handleApiPost(req, res, url, peer);
           return;
         }
         sendJson(res, 404, { ok: false, error: { code: 'not-found', message: `not found: ${pathname}` } });
@@ -2817,14 +2797,6 @@ export function apply(ctx, config = {}) {
   if (!fsService) {
     log.warn?.('%s: ctx.fs unavailable — plugin disabled', name);
     return;
-  }
-
-  // 兼容性检测（启动期）：connection 服务已就位但没有 requestRejection ⇒ 旧宿主。
-  // 此时文件 API 会 fail-closed（503 host-auth-unavailable）；服务稍后才注册的场景
-  // 由每次请求的 fenceStatus 兜底。1.3.0 起不再对这类宿主做 loopback 兼容。
-  const startupConnection = safeGet(ctx, 'connection');
-  if (startupConnection !== undefined && !hostAuthCapability(startupConnection)) {
-    log.warn?.('%s: host connection service lacks requestRejection — file API will fail closed (503 host-auth-unavailable); MarkPilot 1.3+ requires connection authentication', name);
   }
 
   let host;

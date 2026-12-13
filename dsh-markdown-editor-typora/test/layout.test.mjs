@@ -201,6 +201,41 @@ test('锚点：内容区优先用 data-conversation-content', async () => {
   assert.equal(L.findConversationBody(root), body);
 });
 
+test('DSH 0.3 的 conversation.content 插槽不占空间，分栏只调整其主会话内容区', async () => {
+  const L = await getLayout();
+  const { doc, root, body } = makeHost({ phase: 'hero', useAttr: false });
+  const slot = makeEl('div');
+  slot.style.setProperty('display', 'contents');
+  root.children[1] = slot;
+  root._query[':scope > [data-slot-factory="conversation.content"]'] = slot;
+  assert.equal(L.findConversationBody(root), null, '插槽尚未装载时不能挤压空壳');
+  const wrapper = makeEl('div', { children: [body] });
+  slot.children = [wrapper];
+  const main = '[data-conversation-content][data-conversation-variant="main"]';
+  root._query[main] = body;
+  doc.querySelector = selector => selector === main ? body : null;
+  body.closest = selector => selector === '[data-phase]' ? root : null;
+  const embedded = makeHost({ phase: 'active' }).root;
+  doc.querySelectorAll = () => [embedded, root];
+  assert.equal(L.findConversationRoot(doc), root, '主会话优先于活跃的嵌入会话');
+  assert.equal(L.findConversationBody(root), body);
+  L.setSqueezeForTests(true);
+  const engine = L.createLayoutEngine({ doc, win: {}, cfg: CFG });
+  try {
+    assert.equal(engine.apply(), true);
+    assert.equal(body.style.getPropertyValue('margin-left'), '1180px');
+    assert.equal(body.style.getPropertyValue('--dsh-chat-user-width'), '420px');
+    assert.equal(slot.style.getPropertyValue('margin-left'), '');
+    assert.equal(slot.style.getPropertyValue('--dsh-chat-user-width'), '');
+    assert.equal(embedded.children[1].style.getPropertyValue('margin-left'), '');
+    engine.restore();
+    assert.equal(body.style.getPropertyValue('margin-left'), '');
+    assert.equal(body.style.getPropertyValue('--dsh-chat-user-width'), '');
+  } finally {
+    L.setSqueezeForTests(false);
+  }
+});
+
 test('锚点：没有语义属性时退回 children[1]', async () => {
   const L = await getLayout();
   const { root, body } = makeHost({ useAttr: false });
@@ -390,6 +425,29 @@ test('等根：根不存在时不激活，根出现后自动激活', async () =>
   assert.equal(engine.snapshot().active, true, '根出现后应激活');
   assert.equal(body.style.getPropertyValue('--dsh-chat-user-width'), '420px', '变量应写在内容区');
   assert.equal(instances[0].disconnected, true, '激活后观察器应自行断开');
+});
+
+test('DSH 0.3 分步挂载时，先出现空插槽仍会等到主内容区就绪', async () => {
+  const L = await getLayout();
+  const { FakeMO, instances } = makeFakeMO();
+  const { doc, root, body } = makeHost({ useAttr: false });
+  root.children[1] = makeEl('div');
+  root._query[':scope > [data-slot-factory="conversation.content"]'] = root.children[1];
+  const engine = L.createLayoutEngine({ doc, win: {}, cfg: CFG });
+  L.setSqueezeForTests(true);
+  const waiter = L.waitForConversationRoot(engine, { doc, win: {}, MutationObserver: FakeMO, limitMs: 1000 });
+  try {
+    assert.equal(instances[0].disconnected, false);
+    root._query['[data-conversation-content][data-conversation-variant="main"]'] = body;
+    instances[0].fire();
+    assert.equal(instances[0].disconnected, true);
+    assert.equal(engine.snapshot().active, true);
+    assert.equal(body.style.getPropertyValue('--dsh-chat-user-width'), '420px');
+  } finally {
+    waiter.stop();
+    engine.dispose();
+    L.setSqueezeForTests(false);
+  }
 });
 
 test('等根：stop() 之后不再激活', async () => {

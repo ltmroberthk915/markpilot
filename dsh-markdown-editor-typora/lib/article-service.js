@@ -13,6 +13,7 @@
 // 全部失败都以对象返回，路由层永远不会因为这里抛错而 500。
 
 import { randomBytes, randomUUID } from 'node:crypto';
+import { isLiveOwnerPeer } from './host-auth.js';
 
 /** capability 绝对有效期：工作台 tab 正常活不过一天，过期必须重新 bind。 */
 export const CAPABILITY_TTL_MS = 12 * 60 * 60 * 1000;
@@ -123,14 +124,20 @@ export function createArticleService(options = {}) {
   }
 
   /**
-   * 解析请求的 peer。优先用 `connection.admit()`（DSH 现行宿主：给出 PeerId + Principal）；
+   * DSH 0.3 复用 WebServer 已认证的 Peer，读完请求体再检查其生命周期。
+   * DSH 0.2 优先用 `connection.admit()`（给出 PeerId + Principal）；
    * 旧宿主只有 `requestRejection` 时退化为"按认证头派生的稳定同伴 id"。
    * `principal` 必须存在且 `kind === 'owner'` —— 缺字段一律 fail-closed（缺项不是"放行"的理由）。
    * body 自报的身份永远不参与这里。
    * @param {{headers:object}} req
+   * @param {object} [routePeer] WebServer 传入的身份，独立于请求头和正文。
    * @returns {Promise<{ok:true,peerId:string,principal:object}|{ok:false,code:string,error:string}>}
    */
-  async function resolvePeer(req) {
+  async function resolvePeer(req, routePeer) {
+    if (routePeer !== undefined) {
+      if (!isLiveOwnerPeer(routePeer)) return fail(ARTICLE_CODES.scope, '工作台连接无效或已关闭');
+      return { ok: true, peerId: routePeer.id, principal: routePeer.principal };
+    }
     const connection = getService('connection');
     if (connection && typeof connection.admit === 'function') {
       let admitted;
@@ -570,10 +577,11 @@ export function createArticleService(options = {}) {
    * @param {string} method 与 hostApi.invoke 同名（camelCase）
    * @param {object} payload
    * @param {{headers:object}} req
+   * @param {object} [routePeer] WebServer 传入的已认证 Peer。
    */
-  async function handle(method, payload, req) {
+  async function handle(method, payload, req, routePeer) {
     try {
-      const peer = await resolvePeer(req);
+      const peer = await resolvePeer(req, routePeer);
       if (!peer.ok) return peer;
 
       if (method === 'bind') return await bind(payload, peer);
