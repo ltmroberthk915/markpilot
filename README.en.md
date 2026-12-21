@@ -1,3 +1,9 @@
+# MarkPilot 3.8.11 · DSH plugin 2.1.25
+
+Read complex Mermaid flowcharts with offline ELK layout, right-angle connectors and theme-aware labels. Zoom with the mouse wheel and drag to pan. Existing diagrams can still request Dagre. Desktop HTML and PDF exports keep the same layout.
+
+[Windows installer and portable app](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.11) · [DSH plugin 2.1.25](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.25)
+
 # MarkPilot 3.8.2 · DSH plugin 2.1.16
 
 Editor settings now include the Textus Default, Paper, Slate, Forest and Prism palettes. Each has light and dark variants with matching quotation text, backgrounds and borders.

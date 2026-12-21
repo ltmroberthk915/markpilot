@@ -1,3 +1,5 @@
+import { diagramTheme, renderDiagram } from './mermaid-render.js';
+import { mountDiagramViewer } from './mermaid-viewer.js';
 import { mountCellOverlay, ownsCellOverlay, readCellOverlayPlacement, applyCellOverlayPlacement } from "./cell-overlay-host.js";
 import { createAsyncMarkdown } from './async-markdown.js';
 // MarkPilot v3 引擎竖切（C1：CM6 文本基座）
@@ -199,8 +201,6 @@ function loadMermaid(win) {
     s.onload = () => {
       const mk = win.mermaid;
       if (!mk) { mermaidLoading = null; reject(new Error('mermaid 脚本加载完成但没有导出')); return; }
-      mermaidApi = mk;
-      applyMermaidTheme(mermaidTheme());
       resolve(mk);
     };
     s.onerror = () => { mermaidLoading = null; reject(new Error('mermaid 脚本加载失败：' + s.src)); };
@@ -208,17 +208,8 @@ function loadMermaid(win) {
   });
   return mermaidLoading;
 }
-/** mermaid 主题白名单：本产品的主题 id 值域是任意的（telari-dark / github-dark / 护眼米黄…），
- *  而 mermaid **未知主题静默忽略**（实测回显错名但 themeVariables 不变 ✗）⇒ 必须自己收敛 ✓。 */
-function mermaidTheme() {
-  try {
-    const root = document.documentElement;
-    if (root.dataset.mpDark === '1' || root.dataset.mode === 'dark') return 'dark';
-    const id = localStorage.getItem('editor-theme') || '';
-    return /dark/i.test(id) ? 'dark' : 'default';
-  } catch { return 'default'; }
-}
-/** 导出（HTML/文件夹/复制/PDF）用的图主题：**固定 `neutral`** ✓
+function mermaidTheme() { return diagramTheme(document.documentElement); }
+/** 打印、复制和 PDF用的图主题：**固定 `neutral`** ✓
  *  为什么不能跟随编辑器：导出件多半印在白纸上或贴进白底文章 ✓ ——
  *  暗色主题下渲出来的图是"暗色填充 + 白字" ✓，印在纸上就是一片黑块 ✗（2026-10-11 逐页验收实测 ✓）。
  *  为什么用 `neutral` 而不是 `default`：`default` 的甘特图 bar 是**很淡的米色** ✓，
@@ -227,26 +218,6 @@ function mermaidTheme() {
  *  且与"白纸黑字"的导出基调一致 ✓（流程图/时序图也因此更清楚 ✓）。 */
 function exportDiagramTheme() { return 'neutral'; }
 
-/** 按主题重新 initialize（mermaid 的 `initialize` 是全局的 ✓，所以**每次渲染前按本次主题设一次** ✓）。
- *  为什么必须每次设：`initialize` 只在脚本加载时调一次 ✗ ⇒ 一旦要渲"导出用浅色"那份，
- *  编辑面那份就会被同一个全局主题带跑 ✗（两套 SVG 缓存并存的设计就失去意义 ✗）。 */
-let mermaidApi = null;
-function applyMermaidTheme(theme) {
-  const mk = mermaidApi;
-  if (!mk || typeof mk.initialize !== 'function') return false;
-  try {
-    mk.initialize({
-      startOnLoad: false,
-      securityLevel: 'strict',                      // 固定 strict：不许文档脚本执行
-      theme,                                        // 未知主题会被静默忽略 ⇒ 我们自己收敛白名单
-      fontFamily: mermaidFontFamily(),              // 不显式设 ⇒ 标签度量飘、高度缓存也飘
-      flowchart: { useMaxWidth: true },
-      sequence: { useMaxWidth: true },
-      gantt: { useMaxWidth: true },
-    });
-    return true;
-  } catch { return false; }                         // initialize 失败也让调用方继续（渲染时再报错）
-}
 function mermaidFontFamily() {
   try {
     const v = getComputedStyle(document.documentElement).getPropertyValue('--mp-font-body').trim();
@@ -293,16 +264,8 @@ function pumpMermaid() {
   holder.setAttribute('aria-hidden', 'true');
   holder.style.cssText = 'position:absolute;left:-10000px;top:0;width:900px;visibility:hidden;pointer-events:none';
   document.body.appendChild(holder);
-  loadMermaid(window).then((mk) => {
-    /* 【每次渲染前按本次主题重设·2026-10-11】mermaid 的 `initialize` 是**全局**的 ✗，
-       只在脚本加载时调一次的话，"导出用浅色/中性"与"编辑面跟随主题"两套 SVG 会互相带跑 ✗
-       ⇒ 这里按 `job.theme` 再设一次 ✓（队列是串行的 ✓，不会两套主题同时渲 ✓）。 */
-    applyMermaidTheme(job.theme);
-    /* 【顺序纪律】先 parse 再 render（照 VS Code 的做法 ✓）：坏语法在 parse 阶段就被挡下，
-       不会进 render ⇒ **body 里不会留下 d<id> 错误炸弹** ✓（实测：直接 render 坏语法会残留 ✗）。 */
-    return Promise.resolve(mk.parse(job.src)).then(() => mk.render(job.id, job.src, job.holder));
-  }).then(
-    (out) => { job.ok(out && out.svg ? out.svg : ''); },
+  loadMermaid(window).then(mk => renderDiagram(mk, job, mermaidFontFamily(), MP_APP_ROOT + 'mermaid-elk.min.js')).then(
+    (out) => { job.ok(out.svg, null, !out.fallback); },
     (err) => { job.ok('', (err && (err.message || err.str)) || String(err)); },
   ).catch((e) => { job.ok('', String((e && e.message) || e)); })
     .then(() => { holder.remove(); mermaidRunning = false; mermaidDone += 1; pumpMermaid(); });
@@ -320,10 +283,10 @@ function requestMermaid(src, theme, holder, cb) {
     ok: null,
   };
   const p = new Promise((resolve) => {
-    job.ok = (svg, err) => {
+    job.ok = (svg, err, cache = true) => {
       mermaidPending -= 1;
       svgInflight.delete(key);
-      if (svg) {
+      if (svg && cache) {
         const s = svgCache.get(key);
         if (!s) { svgCache.set(key, { svg }); if (svgCache.size > SVG_CACHE_MAX) svgCache.delete(svgCache.keys().next().value); }
       }
@@ -359,15 +322,56 @@ class MermaidWidget extends WidgetType {
     const region = this.region && view.state.field(regionIndexField).byId.get(this.region.id);
     if (region) { box.dataset.mpRegion = region.id; bindContainer(box, region.context); }
     const lease = region ? rendererLifecycle.mount(view, region, box) : null;
-    box.dataset.mpMermaid = svgKey(this.src, this.theme);
-    const hit = svgCache.get(box.dataset.mpMermaid);
-    if (hit && hit.svg) box.innerHTML = hit.svg;
-    else box.textContent = 'mermaid 图表（渲染中…）';
-    /* 【容器必须"不可见但可量"·2026-10-11 实测】一开始用 `display:none` 藏它 ✗ ⇒
-       flowchart 渲染**必然失败**：`Could not find a suitable point for the given distance` ✗
-       （mermaid 的边路由要在**有布局的**容器里量节点坐标 ✓；`display:none` 下全量成 0 ✗）。
-       时序图不量节点坐标 ⇒ 那时只有它"侥幸"能渲染 ✓（正是它暴露了这个差异）。
-       正确做法：离屏 + `visibility:hidden`（**仍有布局** ✓），尺寸给足 ✓。 */
+    box.textContent = 'mermaid 图表（渲染中…）';
+    const viewer = mountDiagramViewer(box, view);
+    let generation = 0;
+    const live = { theme: null, refreshTheme: theme => {
+      if (theme === live.theme) return;
+      live.theme = theme;
+      const version = ++generation;
+      box.dataset.mpMermaid = svgKey(this.src, theme);
+      const hit = svgCache.get(box.dataset.mpMermaid)?.svg;
+      if (hit) { viewer.paint(hit); return; }
+      requestMermaid(this.src, theme, null, (svg, err) => {
+        if (version !== generation || (lease && !lease.valid())) return;
+        if (svg) {
+          viewer.paint(svg);
+          try {
+            const w = box.clientWidth || 0, h = box.offsetHeight || 0;
+            if (w > 0 && h > 0) {
+              const k = heightKey(this.src, theme, w);
+              mermaidHeights.set(k, h);
+              if (mermaidHeights.size > MERMAID_HEIGHT_MAX) mermaidHeights.delete(mermaidHeights.keys().next().value);
+            }
+          } catch { /* 量不到就算了 */ }
+        } else {
+          box.textContent = 'mermaid 渲染失败：' + String(err || '未知错误').slice(0, 300);
+          /* 【取证·2026-10-11】失败时把源码→错误文本记一份（**只读通道**，不改渲染行为 ✓）：
+             图型普查要回答"哪些图型能渲、不能渲的原始错误是什么"，而失败态**不进 svg 缓存** ✗
+             ⇒ 探针只能靠屏幕上的文案；记进一张小表就能按源码精确查到错误 ✓（上限 32 条）。 */
+          try {
+            mermaidErrors.set(this.src, String(err || '未知错误').slice(0, 300));
+            if (mermaidErrors.size > 32) mermaidErrors.delete(mermaidErrors.keys().next().value);
+          } catch { /* 取证失败不影响渲染 */ }
+        }
+        // With min-height, replacing the placeholder can move the next line
+        // without changing contentDOM height. Ask the pinned CM6 view to
+        // measure block heights too, preserving any pending full refresh.
+        if (view.viewState?.mustMeasureContent === false) view.viewState.mustMeasureContent = true;
+        view.requestMeasure();
+      });
+    } };
+    liveDiagramWidgets.add(live);
+    watchDiagramTheme();
+    // A recycled widget can have been offscreen during a palette change.
+    live.refreshTheme(mermaidTheme());
+    box.__mpDisposeDiagram = () => {
+      generation++;
+      liveDiagramWidgets.delete(live);
+      viewer.dispose();
+      box.__mpDisposeDiagram = null;
+    };
+    lease?.cleanup(box.__mpDisposeDiagram);
     /* 【图内链接不许把编辑窗口导航走·2026-10-11】mermaid 生成的 `<a>` 没有 target（strict 档也不加 ✓），
        点在编辑面上会**把整个编辑窗口导航到那个网址** ✗（实测静态扫描：本仓无 will-navigate /
        setWindowOpenHandler 守卫 ✗）⇒ 这里拦下点击、交给宿主的外部浏览器通道 ✓（壳侧有 openExternal ✓）。
@@ -382,32 +386,6 @@ class MermaidWidget extends WidgetType {
         else if (/^https?:/i.test(href)) window.open(href, '_blank', 'noopener');
       } catch { /* 打开失败就什么都不做（绝不回退到"让窗口自己导航" ✗） */ }
     }, true);
-    if (hit?.svg) return box;
-    requestMermaid(this.src, this.theme, null, (svg, err) => {
-      if (lease && !lease.valid()) return;
-      if (box.dataset.mpMermaid !== svgKey(this.src, this.theme)) return;   // 过期结果直接丢 ✓
-      if (svg) {
-        box.innerHTML = svg;                                             // 直接改已挂载 DOM：**不 dispatch** ⇒ 打字路径零成本 ✓
-        try {
-          const w = box.clientWidth || 0, h = box.offsetHeight || 0;
-          if (w > 0 && h > 0) {
-            const k = heightKey(this.src, this.theme, w);
-            mermaidHeights.set(k, h);
-            if (mermaidHeights.size > MERMAID_HEIGHT_MAX) mermaidHeights.delete(mermaidHeights.keys().next().value);
-          }
-        } catch { /* 量不到就算了 */ }
-      } else {
-        box.textContent = 'mermaid 渲染失败：' + String(err || '未知错误').slice(0, 300);
-        /* 【取证·2026-10-11】失败时把源码→错误文本记一份（**只读通道**，不改渲染行为 ✓）：
-           图型普查要回答"哪些图型能渲、不能渲的原始错误是什么"，而失败态**不进 svg 缓存** ✗
-           ⇒ 探针只能靠屏幕上的文案；记进一张小表就能按源码精确查到错误 ✓（上限 32 条）。 */
-        try {
-          mermaidErrors.set(this.src, String(err || '未知错误').slice(0, 300));
-          if (mermaidErrors.size > 32) mermaidErrors.delete(mermaidErrors.keys().next().value);
-        } catch { /* 取证失败不影响渲染 */ }
-      }
-      view.requestMeasure();
-    });
     return box;
   }
   /* CM6 契约：estimatedHeight 必须是数值；-1＝无估计（基类哨兵）。**绝不下发 undefined** ✗
@@ -416,8 +394,8 @@ class MermaidWidget extends WidgetType {
     const s = mermaidHeights.get(heightKey(this.src, this.theme, (typeof mermaidWidthHint === 'number' ? mermaidWidthHint : 800)));
     return typeof s === 'number' && s > 0 ? s : -1;
   }
-  ignoreEvent() { return false; }                                        // 让链接点击能被我们拦下
-  destroy(dom) { rendererLifecycle.release(dom); }
+  ignoreEvent(event) { return !!event.target?.closest?.('.mp-diagram-expand'); }
+  destroy(dom) { rendererLifecycle.release(dom); dom.__mpDisposeDiagram?.(); }
 }
 let mermaidWidthHint = 800;                                              // 由装饰层在量到容器宽时更新（桶内稳定）
 function scanMermaidBlocks(doc, blocks = scanFencedBlocks(doc)) {
@@ -480,15 +458,10 @@ const mermaidDecorations = StateField.define({
 // remains bounded independently and cannot evict an earlier exported diagram.
 window.mpMermaid = {
   /** Render through the shared queue; the caller releases svgs in finally. */
-  async prerender(md) {
+  async prerender(md, { screen = false } = {}) {
     const blocks = scanMermaidBlocks(Text.of(String(md || '').split('\n'))).map(b => b.src).filter(s => s.trim());
-    /* 【导出应当用**浅色主题**渲图·2026-10-11 逐页验收实测缺陷】
-       原先导出走 `mermaidTheme()`（跟随编辑器深/浅色）✗ ⇒ 暗色主题下导出的 PDF/HTML 里
-       图是**暗色填充 + 白字** ✓ —— 屏幕上没问题，**印在白纸上就是一片黑块** ✗
-       （实测：白纸、黑标题、正文清晰 ✓，唯独流程图节点是近黑块 ✗，很别扭）。
-       ⇒ 导出与打印同口径用**浅色** ✓（与壳层 PRINT_CSS 的"白纸黑字"一致 ✓）；
-         编辑面仍跟随主题 ✓（缓存键含主题 ⇒ 两套 SVG 并存，互不干扰 ✓）。 */
-    const expTheme = exportDiagramTheme();
+    // HTML inherits the page palette. PDF and copy use the print palette.
+    const expTheme = screen ? mermaidTheme() : exportDiagramTheme();
     const svgs = new Map(), counts = new Map(), todo = [];
     for (const src of blocks) counts.set(src, (counts.get(src) || 0) + 1);
     let bytes = 0, 成功 = 0;
@@ -567,18 +540,18 @@ const mdFenceHeightKey = (src, theme, contextVersion, width = mdFenceWidthHint) 
  * Watch the same two attributes the toolbar already observes, and refresh only
  * widgets whose Mermaid color key actually changed. No CM transaction is
  * dispatched here, so the selection/caret cannot move. */
-const mdFenceLiveWidgets = new Set();
-let mdFenceThemeObserver = null;
-function watchMdFenceTheme() {
-  if (mdFenceThemeObserver || typeof MutationObserver !== 'function' || !document.documentElement) return;
-  mdFenceThemeObserver = new MutationObserver(() => {
+const liveDiagramWidgets = new Set();
+let diagramThemeObserver = null;
+function watchDiagramTheme() {
+  if (diagramThemeObserver || typeof MutationObserver !== 'function' || !document.documentElement) return;
+  diagramThemeObserver = new MutationObserver(() => {
     const next = mermaidTheme();
-    for (const live of [...mdFenceLiveWidgets]) {
+    for (const live of [...liveDiagramWidgets]) {
       try { live.refreshTheme(next); } catch { /* 单个 widget 失败不影响其它 */ }
     }
   });
-  mdFenceThemeObserver.observe(document.documentElement, {
-    attributes: true, attributeFilter: ['data-mode', 'data-editor-theme', 'data-mp-dark'],
+  diagramThemeObserver.observe(document.documentElement, {
+    attributes: true, attributeFilter: ['data-mode', 'data-editor-theme', 'data-mp-dark', 'data-mp-reading', 'style'],
   });
 }
 
@@ -752,8 +725,8 @@ class MarkdownFenceWidget extends WidgetType {
       anchors: !/<!--/.test(body), refreshTheme: () => {},
     };
     try { box.__mpMdFenceLive = live; } catch { }
-    mdFenceLiveWidgets.add(live);
-    watchMdFenceTheme();
+    liveDiagramWidgets.add(live);
+    watchDiagramTheme();
     const later = fn => typeof queueMicrotask === 'function' ? queueMicrotask(fn) : Promise.resolve().then(fn);
     const requestMeasure = () => { try { inputView.requestMeasure(); } catch { /* 视图已销毁 */ } };
     const rememberHeight = () => {
@@ -884,7 +857,7 @@ class MarkdownFenceWidget extends WidgetType {
   ignoreEvent() { return false; }
   destroy(dom) {
     const live = dom && dom.__mpMdFenceLive;
-    if (live) { live.disposed = true; mdFenceLiveWidgets.delete(live); }
+    if (live) { live.disposed = true; liveDiagramWidgets.delete(live); }
     try { if (dom) delete dom.__mpMdFenceLive; } catch { /* 忽略 */ }
   }
 }
@@ -2322,7 +2295,6 @@ function scanLineStyles(doc, blocks = scanFencedBlocks(doc), structure = null) {
 const mappedLineStyleEdits = new WeakSet();
 function mapLineStyles(value, tr) {
   const plan = tr.state.field(editPlan), delta = tr.newDoc.length - tr.startState.doc.length;
-  const map = p => tr.changes.mapPos(p, 1);
   // All changes are on one physical line. Its neighbours keep their exact text
   // and line number. Going back to the document tree to read each is redundant.
   function line(old) {
@@ -2332,7 +2304,10 @@ function mapLineStyles(value, tr) {
   }
   mappedLineStyleEdits.add(tr);
   return {
-    headings: value.headings.map(h => ({ ...h, from: map(h.from), to: map(h.to) })),
+    // editPlan guarantees an unchanged heading prefix on the edited line.
+    // Inserting at its end adds title text, never more hidden syntax.
+    headings: value.headings.map(h => h.from <= plan.before.to || !delta
+      ? h : { ...h, from: h.from + delta, to: h.to + delta }),
     styled: value.styled.map(s => ({ ...s, line: line(s.line) })),
     hrs: value.hrs.map(line), fenceLines: value.fenceLines.map(line),
     codeLines: value.codeLines.map(c => ({ ...c, line: line(c.line) })),
@@ -9126,6 +9101,7 @@ const clickToSource = EditorView.domEventHandlers({  mousedown(event, view) {
        mouseup 时位移 ≤4px 才显式落位 —— 与块公式的 click-vs-drag 同一套判据。 */
     const mermaid = event.target?.closest?.('.mp-mermaid[data-mp-region]');
     if (mermaid) {
+      if (event.target?.closest?.('.mp-diagram-expand')) return true;
       if (view.state.readOnly || event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey ||
           (event.detail || 1) >= 2 || (event.target?.closest?.('a'))) return false;
       const index = view.state.field(regionIndexField), r = index.byId.get(mermaid.dataset.mpRegion);
@@ -10239,6 +10215,36 @@ html[data-mp-statusbar="1"] .mp-zoom-wrap { height: calc(100% - 24px); }
    ⚠️ 本注释在 CSS 模板字符串体内，**不许出现反引号**。 */
 .mp-mermaid { display: block; padding: 8px 0 12px; text-align: center; overflow-x: auto; }
 .mp-mermaid svg { max-width: 100%; height: auto; }
+.mp-mermaid[data-mp-mermaid] { position:relative; padding:34px 0 12px; }
+.mp-mermaid[data-mp-mermaid] > svg { max-height:70vh; vertical-align:middle; }
+.mp-diagram-expand, .mp-diagram-tools button {
+  box-sizing:border-box; display:inline-grid; place-items:center; min-width:31px; height:31px; padding:0 8px;
+  border:1px solid var(--mp-border); border-radius:8px; cursor:pointer;
+  color:var(--mp-fg); background:var(--mp-bg); font:500 13px/1 system-ui,sans-serif;
+}
+.mp-diagram-expand { position:absolute; top:2px; right:2px; z-index:1; }
+.mp-diagram-expand::before {
+  content:""; width:14px; height:14px; box-sizing:border-box; border:1.6px solid currentColor; border-radius:2px;
+  clip-path:polygon(0 0,36% 0,36% 36%,64% 36%,64% 0,100% 0,100% 36%,64% 36%,64% 64%,100% 64%,100% 100%,64% 100%,64% 64%,36% 64%,36% 100%,0 100%,0 64%,36% 64%,36% 36%,0 36%);
+}
+.mp-diagram-expand:hover, .mp-diagram-tools button:hover { background:var(--mp-codeBg); border-color:var(--mp-primary); }
+.mp-diagram-expand:focus-visible, .mp-diagram-tools button:focus-visible { outline:2px solid var(--mp-primary); }
+.mp-diagram-dialog {
+  box-sizing:border-box; width:calc(100vw - 32px); height:calc(100vh - 32px); max-width:none; max-height:none;
+  margin:auto; padding:0; border-radius:15px; border:1px solid var(--mp-border); overflow:hidden;
+  color:var(--mp-fg); background:var(--mp-bg); box-shadow:0 18px 72px #0004; -webkit-app-region:no-drag;
+}
+.mp-diagram-dialog[open] { display:flex; flex-direction:column; }
+.mp-diagram-dialog::backdrop { background:rgb(8 12 18 / 50%); }
+.mp-diagram-tools { display:flex; justify-content:center; align-items:center; gap:6px; padding:10px; border-bottom:1px solid var(--mp-border); flex-wrap:wrap; }
+.mp-diagram-tools output { min-width:50px; font:500 13px system-ui,sans-serif; text-align:center; font-variant-numeric:tabular-nums; }
+.mp-diagram-tools button:is([data-action=in],[data-action=out],[data-action=close]) { font-size:19px; }
+.mp-diagram-tools button[data-action=close] { margin-left:12px; }
+.mp-diagram-stage { flex:1; min-height:0; overflow:hidden; position:relative; outline:none; user-select:none; touch-action:none; }
+.mp-diagram-stage.pannable { cursor:grab; }
+.mp-diagram-stage.pannable:active { cursor:grabbing; }
+.mp-diagram-stage > div { position:absolute; left:50%; top:50%; width:max-content; pointer-events:none; }
+@media print { .mp-diagram-expand, .mp-diagram-dialog { display:none !important; } }
 .mp-mermaid[data-mp-mermaid]:empty::after { content: 'mermaid 图表（渲染中…）'; color: var(--mp-muted); font-size: 12px; }
 /* 【显式 Markdown 围栏预览·2026-11-16】整块替换成它自己的内容，不加卡片、边框、
    按钮或切换壳；排版只用主题变量，与正文/公式/表格/图表同一套配色。

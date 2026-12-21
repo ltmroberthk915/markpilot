@@ -11,6 +11,26 @@ const root = path.resolve(__dirname, '../../..');
 const local = name => pathToFileURL(path.join(root, 'dsh-markpilot/src-cm6', name)).href;
 const cm = name => pathToFileURL(path.join(root, 'dsh-markpilot/node_modules/@codemirror', name, 'dist/index.js')).href;
 
+test('external Mermaid paste removes only a single bare wrapper, preserving diagram bytes', async () => {
+  const { pastedMermaidBlock } = await import(local('markdown-fence.js'));
+  const t = '`'.repeat(3), q = t + '`';
+  const body = 'flowchart TD\n    A["甲<br/>乙"] --> B\n\n    style A fill:#dbeafe,stroke:#2563eb,color:#123';
+  const diagram = t + 'Mermaid\n' + body + '\n' + t;
+  const wrap = text => q + '\n' + text + '\n' + q;
+  assert.equal(pastedMermaidBlock(diagram), diagram);
+  assert.equal(pastedMermaidBlock(wrap(diagram)), diagram);
+  assert.equal(pastedMermaidBlock((wrap(diagram) + '\n').replaceAll('\n','\r\n')), diagram + '\n');
+  assert.equal(pastedMermaidBlock('\n' + wrap('\n' + diagram + '\n') + '\n'), '\n\n' + diagram + '\n\n');
+  for (const other of [
+    '', wrap(t + 'mermaid\n\n' + t), wrap('intro\n' + diagram), wrap(diagram + '\noutro'),
+    wrap(diagram + '\n' + diagram), wrap(diagram + '\ntext\n' + t + 'js\nx\n' + t),
+    q + 'markdown\n' + diagram + '\n' + q, q + 'mermaid\n' + body + '\n' + q,
+    wrap(diagram.replace('Mermaid', 'javascript')), wrap(diagram.replace('Mermaid', 'mermaid demo')),
+    wrap(diagram.slice(0, -1)), wrap(diagram).slice(0, -1), wrap(wrap(diagram)),
+    wrap(diagram.replaceAll('\n','\n> ')), '    ' + diagram, '> ' + diagram, '~~~\n' + diagram + '\n~~~',
+  ]) assert.equal(pastedMermaidBlock(other), null, other);
+});
+
 test('only explicit markdown and md aliases opt in, case-insensitively', async () => {
   const { isMarkdownFence, markdownFenceAlias } = await import(local('markdown-fence.js'));
   for (const info of ['md', 'MD', 'Md', 'markdown', 'Markdown', 'MARKDOWN', 'markdown title=doc', 'md {.compact}']) {

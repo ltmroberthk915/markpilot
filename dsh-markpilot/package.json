@@ -63,7 +63,9 @@
     "@lezer/common": "^1.5.3",
     "@lezer/highlight": "^1.2.5",
     "@lezer/markdown": "^1.7.2",
+    "@mermaid-js/layout-elk": "0.2.3",
     "codemirror": "^6.0.2",
+    "elkjs": "0.9.3",
     "esbuild": "^0.28.2",
     "katex": "^0.19.0"
   },

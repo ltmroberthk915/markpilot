@@ -1,5 +1,5 @@
 import { Text } from '@codemirror/state';
-import { codeBody, scanFencedBlocks } from './markdown-context.js';
+import { codeBody, scanFenceLines, scanFencedBlocks } from './markdown-context.js';
 
 /* Explicit Markdown fences only.
  *
@@ -17,6 +17,39 @@ export function markdownFenceAlias(info) {
 }
 
 export const isMarkdownFence = info => markdownFenceAlias(info) !== null;
+
+// External paste only. An unlabelled PRE can carry a complete Markdown
+// diagram, or a copy operation may already have protected it with four ticks.
+// Check the first real closing fence, not just the beginning and end of text.
+export function pastedMermaidBlock(value) {
+  if (!/^[\t \r\n]*`{3,4}(?!`)/.test(value)) return null;
+  const lines = value.replace(/\r\n?/g, '\n').split('\n');
+  let lo = 0, hi = lines.length - 1;
+  const skipBlank = () => {
+    while (lo <= hi && !lines[lo].trim()) lo++;
+    while (hi >= lo && !lines[hi].trim()) hi--;
+  };
+  skipBlank();
+  const outer = /^ {0,3}`{4}[ \t]*$/;
+  const wrapped = outer.test(lines[lo]);
+  const first = lo, last = hi;
+  if (wrapped) {
+    if (!outer.test(lines[hi])) return null;
+    lo++; hi--;
+    skipBlank();
+  }
+  if (hi - lo < 2 || !/^ {0,3}`{3}[ \t]*mermaid[ \t]*$/i.test(lines[lo]) ||
+      !/^ {0,3}`{3}[ \t]*$/.test(lines[hi])) return null;
+  const body = lines.slice(lo, hi + 1);
+  const [block] = scanFenceLines(body);
+  if (!block || block.closeFrom == null || block.endLine !== body.length ||
+      !body.slice(1, -1).some(line => line.trim())) return null;
+  if (wrapped) {
+    lines.splice(last, 1);
+    lines.splice(first, 1);
+  }
+  return lines.join('\n');
+}
 
 /** Body bytes of one fence, with its container prefix and opening indent removed.
  *  The same `codeBody` contract used by the Mermaid projection and the exporter is

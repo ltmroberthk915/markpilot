@@ -1,3 +1,13 @@
+# MarkPilot 3.8.11 · DSH 插件 2.1.25
+
+复杂的 Mermaid 流程图现在默认使用 ELK 离线布局。多条连线沿水平和垂直方向排布，圆角节点和中文标签随明暗主题切换。已有文档仍可指定 Dagre。
+
+将单独一张 Mermaid 图粘贴到正文时，编辑器会识别包在图表外的四反引号。点击「放大查看图表」，用滚轮缩放、拖动平移，按 0 适应窗口，按 Esc 返回正文。
+
+桌面版导出 HTML 和 PDF 时沿用编辑器的图表布局，PDF 使用浅色配色，便于打印。
+
+[Windows 安装程序与便携版](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.11) · [DSH 插件 2.1.25](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.25)
+
 # MarkPilot 3.8.2 · DSH 插件 2.1.16
 
 在「更多 → 编辑器设置 → 主题与字体 → 内置配色」可选择 Textus 默认、纸张、石板、森林和棱镜。每套都有浅色和深色。引用区的文字、背景和左边线随配色切换。
