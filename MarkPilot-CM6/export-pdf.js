@@ -133,6 +133,8 @@ const PRINT_CSS = `
   td, th { overflow-wrap: anywhere; word-break: break-word; }
 
   /* ③ 图片：不超过页宽，整张不跨页 */
+  .mp-mermaid { break-inside: avoid; page-break-inside: avoid; overflow: visible !important; }
+  .mp-mermaid > svg { max-width: 100%; max-height: 250mm; height: auto; }
   img { max-width: 100% !important; height: auto !important;
         break-inside: avoid; page-break-inside: avoid; }
 

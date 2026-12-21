@@ -27,7 +27,8 @@ async function rich(node) {
   const start=src.indexOf('  function clipboardCodeText'),end=src.indexOf('  function tableRowsFromElement',start);
   assert(start>=0&&end>start);
   const {clipboardFormula,clipboardStyle,serializeClipboardRuns}=await moduleAt(path.join(engine,'rich-clipboard.js'));
-  return new Function('codeSpanMarkers','clipboardFormula','clipboardStyle','serializeClipboardRuns','node',src.slice(start,end)+'\nreturn htmlRichToMd(node);')((await inline).codeSpanMarkers,clipboardFormula,clipboardStyle,serializeClipboardRuns,node);
+  const {pastedMermaidBlock}=await moduleAt(path.join(engine,'markdown-fence.js'));
+  return new Function('codeSpanMarkers','clipboardFormula','clipboardStyle','serializeClipboardRuns','pastedMermaidBlock','node',src.slice(start,end)+'\nreturn htmlRichToMd(node);')((await inline).codeSpanMarkers,clipboardFormula,clipboardStyle,serializeClipboardRuns,pastedMermaidBlock,node);
 }
 test('a reverse code command with internal ticks preserves the next line and the literal caret',async()=>{
   const {wrap}=await toolbar,{undo,redo}=await commands,{renderInline}=await inline;
@@ -53,6 +54,16 @@ test('a preformatted rich fragment retains br-delimited code rows and their inde
   const data=element('BODY',{},element('PRE',{},element('CODE',{class:'language-js'},
     element('SPAN',{},'if (ok)'),element('BR'), '  run()',element('BR'), '// '+tick.repeat(3))));
   assert.equal(await rich(data),tick.repeat(4)+'js\nif (ok)\n  run()\n// '+tick.repeat(3)+'\n'+tick.repeat(4));
+});
+test('unlabelled PRE can carry a complete Mermaid diagram between rich paragraphs', async()=>{
+  const t=tick.repeat(3), q=t+tick, diagram=t+'mermaid\nflowchart TD\n    A --> B\n'+t;
+  const pre=(text,cls='')=>element('PRE',{},element('CODE',{class:cls},text));
+  for(const input of [diagram,q+'\n'+diagram+'\n'+q]){
+    const data=element('BODY',{},element('P',{},'Lead'),pre(input),element('P',{},'Tail'));
+    assert.equal(await rich(data),'Lead\n\n'+diagram+'\n\nTail');
+  }
+  assert.equal(await rich(element('BODY',{},pre(diagram,'language-js'))),q+'js\n'+diagram+'\n'+q);
+  assert.equal(await rich(element('BODY',{},pre('Example\n'+diagram))),q+'\nExample\n'+diagram+'\n'+q);
 });
 test('rich link labels retain literal brackets within formatting while inline code stays opaque',async()=>{
   const {renderInline}=await inline;

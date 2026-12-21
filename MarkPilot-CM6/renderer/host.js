@@ -1129,6 +1129,12 @@ async function wechatDraftFlow() {
 
 /* 菜单缩放 → 引擎的内容缩放（工具岛不跟着变）。引擎没就位时退回壳层整页缩放（不静默）。 */
 function zoomVia(kind, v) {
+  // Native menu accelerators can arrive without a DOM keydown on the modal.
+  const viewer = document.querySelector('dialog.mp-diagram-dialog[open]');
+  if (viewer) {
+    viewer.querySelector('[data-action="' + (kind === 'set' ? 'fit' : v > 0 ? 'in' : 'out') + '"]')?.click();
+    return;
+  }
   const z = window.mpZoom;
   try {
     if (z && typeof z[kind] === 'function') { z[kind](v); return; }

@@ -11,6 +11,7 @@
    就会出现"渲染成表了、命令说不在表内"。 */
 import { tableLead, withTableLead, isFenceAt, isSeparatorBody, tableSpanOf } from "./tables.js";
 import { codeBlockAt, quoteLead, scanFenceLines, codeBody, inFrontMatter, listMarkerOf } from './markdown-context.js';
+import { pastedMermaidBlock } from './markdown-fence.js';
 import { EditorSelection } from '@codemirror/state';
 import { sourceFrontMatter } from './frontmatter.js';
 import { SearchQuery, getSearchQuery, setSearchQuery } from '@codemirror/search';
@@ -1027,6 +1028,8 @@ export function installExtras(deps) {
   const exportCssText = () => exportTypoCss() + '\n' + (fontsLocked() ? '' : fontPreferenceCss(fontPreferences, true)) + '\n'
     + '.mp-math-block{margin:14px 0;text-align:center;overflow-x:auto;overflow-y:hidden}\n'
     + '.mp-math-block .katex-display{margin:0}\n'
+    + '.mp-mermaid{text-align:center;margin:1em 0;break-inside:avoid}.mp-mermaid>svg{max-width:100%;height:auto;vertical-align:middle}\n'
+    + '@media print{.mp-mermaid>svg{max-height:250mm}.mp-mermaid>svg[data-mp-theme="dark"]{background:#1c1e23;print-color-adjust:exact}}\n'
     + '.mp-math{white-space:nowrap}\n'
     + 'pre.mp-math{font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mp-com);white-space:pre-wrap;margin:10px 0}\n'
     /* 脚注：只新增类名，不带任何全局选择器；没有脚注的文档渲染结果不受影响。 */
@@ -1709,7 +1712,7 @@ export function installExtras(deps) {
     /* 【mermaid 预渲染·2026-10-11】与公式同一个范式：**先 await 一次**把全部图表渲进缓存，
        下面的同步生成器才能直接查缓存吐 `<div class="mp-mermaid">` ✓（一个钩子覆盖 HTML/PDF/复制 ✓）。 */
     let mermaidStat = null;
-    try { if (window.mpMermaid?.prerender) mermaidStat = await window.mpMermaid.prerender(pub); }
+    try { if (window.mpMermaid?.prerender) mermaidStat = await window.mpMermaid.prerender(pub, { screen: true }); }
     catch (e) { toast('导出失败：' + (e?.message || e)); return { ok: false, error: String(e?.message || e) }; }
     try {
     const msMathCss = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
@@ -2116,7 +2119,7 @@ export function installExtras(deps) {
     let chunks = 0, mermaidStat = null;
     try {
       const mathCss = mathApi ? await buildMathCss() : '';
-      if (window.mpMermaid?.prerender) mermaidStat = await window.mpMermaid.prerender(pub);
+      if (window.mpMermaid?.prerender) mermaidStat = await window.mpMermaid.prerender(pub, { screen: !opts.pdfSessionId });
       const append = async text => {
         const r = await host.exportAppendHtml({ id: beg.id, text });
         if (!r?.ok) throw new Error(r?.error || '写入失败');
@@ -4881,6 +4884,9 @@ export function installExtras(deps) {
           if (m) { lang = m[1]; break; }
         }
         const text = clipboardCodeText(el);
+        // Keep surrounding rich blocks, but don't fence a diagram twice.
+        const diagram = !lang && pastedMermaidBlock(text);
+        if (diagram) { blocks.push(diagram); continue; }
         let run = 0, maxRun = 0;
         for (const ch of text) { if (ch === '`') { run++; if (run > maxRun) maxRun = run; } else run = 0; }
         const fence = '`'.repeat(Math.max(3, maxRun + 1));
@@ -5885,7 +5891,9 @@ export function installExtras(deps) {
        TSV 形态下 markdownTableVerbatim 返回 null，仍走 rowsToMdTable 原路径。 */
     const mdVerbatim = (!sourceClipboard && rows && markdownTableVerbatim(plain)) || null;
     const convertHtml = !sourceClipboard && !!htmlDoc && (htmlHasTable || htmlHasMath || !plainIsTableOnly);
-    if (!convertHtml && !rows && !sourceClipboard) return;
+    const plainDiagram = !sourceClipboard && !htmlDoc && allRanges.length === 1 &&
+      !literalRange(allRanges[0]) && pastedMermaidBlock(plain);
+    if (!convertHtml && !rows && !sourceClipboard && !plainDiagram) return;
     /* 【P0-4·2026-10-10 由"表格日常"普查查出（剪贴板可用后复验为真缺陷）】
        ① 光标停在**表格行内**（但没有格覆盖层，例如点表格左侧空白 / 表头行）时，多行 TSV 会走
           普通块插入 ⇒ **原表被劈开**：实测管道数 `[4,4,4,4,4]` 变成 `[4,4,8,4,4,4]`，
@@ -5944,11 +5952,31 @@ export function installExtras(deps) {
       }
       catch { text = plain || htmlDoc.body.textContent || ''; }
       if (!text.trim()) text = plain;
-    } else text = mdVerbatim || rowsToMdTable(rows);
+    } else if (plainDiagram) text = plainDiagram;
+    else text = mdVerbatim || rowsToMdTable(rows);
     if (!text) return;
     event.preventDefault();
     const sel = v.state.selection.main;
     const doc = v.state.doc;
+    // A rich selection can also end with a diagram after several paragraphs.
+    let endsInDiagram = !!plainDiagram;
+    if (convertHtml && allRanges.length === 1 && !literalRange(sel) && /`{3}[ \t]*$/.test(text)) {
+      const last = scanFenceLines(text.split('\n')).at(-1);
+      endsInDiagram = last?.closeFrom != null && last.to === text.length && /^mermaid$/i.test(last.info);
+    }
+    if (endsInDiagram) {
+      // A caret on the closing fence keeps source mode active. Reuse the
+      // next line when possible and keep insertion + caret in one undo step.
+      let insert = pasteTextAtRange(v.state, sel, text, true);
+      if (text.endsWith('\n') && insert.endsWith(text + '\n')) insert = insert.slice(0, -1);
+      let anchor = sel.from + insert.length;
+      if (!insert.endsWith('\n')) {
+        if (sel.to === doc.length) insert += '\n';
+        anchor++;
+      }
+      v.dispatch({ changes: { from: sel.from, to: sel.to, insert }, selection: { anchor }, userEvent: 'input.paste' });
+      return;
+    }
     const blockPaste = !!rows || !!htmlDoc?.body.querySelector(HTML_BLOCKS);
     /* 【#40·2026-10-18 实测缺陷 N4】分隔行判据只看"光标在本行首/尾"，不看**相邻行是不是表行**：
        紧贴表格下方行首粘 TSV 时 headNl='' ⇒ 新表直接接在旧表最后一行后；紧贴表格上方行尾时 tailNl=''

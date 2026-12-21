@@ -116,6 +116,26 @@ if (fs.existsSync(MERMAID_SRC)) {
   process.exit(4);
 }
 
+// Keep ELK outside the startup bundle. Its lazy imports must resolve locally
+// even when the document changes <base> or the machine is offline.
+const elkOut = path.join(path.dirname(MERMAID_DST), 'mermaid-elk.min.js');
+execFileSync(process.execPath, [
+  ESBUILD_BIN, 'node_modules/@mermaid-js/layout-elk/dist/mermaid-layout-elk.core.mjs',
+  '--bundle', '--format=iife', '--global-name=mpMermaidELK', '--minify',
+  '--legal-comments=inline', '--outfile=' + elkOut,
+], { cwd: ENGINE_DIR, stdio: 'inherit', windowsHide: true });
+const licenses = [
+  ['@mermaid-js/layout-elk', 'LICENSE'], ['elkjs', 'LICENSE.md'],
+  ['d3', 'LICENSE'],
+].map(([name, file]) => {
+  const folder = path.join(ENGINE_DIR, 'node_modules', name);
+  const pkg = JSON.parse(fs.readFileSync(path.join(folder, 'package.json'), 'utf8'));
+  return name + ' ' + pkg.version + '  https://www.npmjs.com/package/' + name + '/v/' + pkg.version +
+    '\n' + fs.readFileSync(path.join(folder, file), 'utf8');
+});
+fs.writeFileSync(elkOut + '.LICENSE.txt', licenses.join('\n\n'));
+console.log('· ELK ' + sha16(elkOut));
+
 /* ④ 可选打包 */
 if (process.argv.includes('--package')) {
   try {

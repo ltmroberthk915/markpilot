@@ -68,6 +68,9 @@ test('mapped heading, rule and fence decorations match a full rebuild across sel
   }
   function step(spec) {
     state = state.update(spec).state;
+    // Rebuilding decorations alone still trusts the incrementally mapped prefixes.
+    const fresh = EditorState.create({ doc: state.doc, extensions });
+    assert.deepEqual(state.field(lineStylesField).headings, fresh.field(lineStylesField).headings);
     assert.deepEqual(snapshot(state.field(headingDecorations)), snapshot(buildHeadingDecorations(state)));
   }
   for (const n of [1, 2, 5, 7]) {
@@ -83,4 +86,23 @@ test('mapped heading, rule and fence decorations match a full rebuild across sel
   step({ effects: readOnly.reconfigure(EditorState.readOnly.of(false)) });
   step({ changes: { from: state.doc.line(3).from + 1, insert: 'x' } });
   step({ changes: { from: 0, to: 1 } });
+
+  for (let level = 1; level <= 6; level++) {
+    const prefix = '#'.repeat(level) + (level === 3 ? '\t' : ' ');
+    const doc = '# before\n' + prefix + '\nplain\n## after';
+    const start = doc.indexOf('\n') + 1, pos = start + prefix.length;
+    state = EditorState.create({ doc, extensions, selection: { anchor: pos } });
+    const edit = (from, to, insert) => step({ changes: { from, to, insert }, selection: { anchor: from + insert.length } });
+    edit(pos, pos, 'k');
+    edit(pos, pos + 1, 'kan');
+    edit(pos, pos + 3, '看');
+    step({ selection: { anchor: state.doc.line(3).from } });
+    assert.deepEqual(snapshot(state.field(headingDecorations)).map(([a,b]) => state.sliceDoc(a,b)), ['# ', prefix, '## ']);
+    edit(pos, pos, '先');
+    edit(pos - 1, pos + 2, prefix.at(-1) + '标题');
+    edit(pos, pos + 2, '');
+    edit(pos, pos, '文');
+    edit(pos + 1, pos + 1, '字');
+    step({ selection: { anchor: 0 } });
+  }
 });

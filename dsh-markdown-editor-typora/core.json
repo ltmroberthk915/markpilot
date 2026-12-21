@@ -1,8 +1,8 @@
 {
   "core": "MarkPilot CM6",
-  "version": "3.8.7",
+  "version": "3.8.11",
   "source": "../MarkPilot-CM6/renderer/cm6",
-  "syncedAt": "2026-12-07T18:20:14.956Z",
+  "syncedAt": "2026-12-21T13:26:42.018Z",
   "generator": "scripts/sync-core.mjs",
   "files": [
     {
@@ -312,8 +312,8 @@
     },
     {
       "path": "app.js",
-      "sha256": "40887ccd23dfaa9da360ae08090d2e3e08969203a7ab9cb3e1713b60b6150703",
-      "bytes": 1891824
+      "sha256": "82ddb60dc6bc3546d9e5af28394c0ca43510edc0e1ba8be44eae6cde3a472820",
+      "bytes": 1904045
     },
     {
       "path": "fonts/KaTeX_AMS-Regular-CYEKBG2K.woff",
@@ -621,6 +621,16 @@
       "bytes": 65964
     },
     {
+      "path": "mermaid-elk.min.js",
+      "sha256": "f958d7f03c6c5b5d6c9f8f64a75125394e70fed480002de5c68ba18dd1de2b5e",
+      "bytes": 5122783
+    },
+    {
+      "path": "mermaid-elk.min.js.LICENSE.txt",
+      "sha256": "b9d289b6c14bdad9c139ce352deb0182b6ac0dfd5c2cf2590da4ea71b26ba0a3",
+      "bytes": 16503
+    },
+    {
       "path": "mermaid.min.js",
       "sha256": "581ed7d74bd9048d0e3a91363927d72ef22942d7722546b27f7cc29e35390eb8",
       "bytes": 3572661
@@ -631,5 +641,5 @@
       "bytes": 486
     }
   ],
-  "coreHash": "596e2250e7dda13dd7f4dd85e50706c29b6d850cd2d8db009fea3b73acf6c606"
+  "coreHash": "0e94b20e4658341bf20acfc94f2b843735000b0a3e8b4123b51a343ea2a63cfd"
 }
