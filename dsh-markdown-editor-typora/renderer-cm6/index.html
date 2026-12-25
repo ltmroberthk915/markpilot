@@ -48,14 +48,18 @@
        不碰选区与光标、不碰任何尺寸或排版属性。
        关闭透明（off）时本段一条规则都不命中 ⇒ 配方纸色逐位保留；发布预览走 .mp-article
        子树、与这里的 html 作用域无关，同样不受影响。 */
-    html[data-mp-transparent="on"],
-    html[data-mp-transparent="on"] body,
-    html[data-mp-transparent="on"] .cm-editor,
-    html[data-mp-transparent="on"] .cm-scroller,
-    html[data-mp-transparent="on"] .cm-content,
-    html[data-mp-transparent="on"] .cm-gutters,
-    html[data-mp-transparent="on"] .mp-zoom-wrap,
-    html[data-mp-transparent="on"] #editor {
+    /* 全屏是例外：requestFullscreen 会把 iframe 的 <html> 放进独立顶层，
+       透明后露出的是浏览器全屏黑底，而不是宿主应用的浅色背景，浅色主题会变成
+       深色字落在黑底上。全屏期间保留引擎按明暗主题/书页配方算好的不透明底色；
+       退出全屏后 :fullscreen 不再匹配，透明模式立即恢复。 */
+    html[data-mp-transparent="on"]:not(:fullscreen),
+    html[data-mp-transparent="on"]:not(:fullscreen) body,
+    html[data-mp-transparent="on"]:not(:fullscreen) .cm-editor,
+    html[data-mp-transparent="on"]:not(:fullscreen) .cm-scroller,
+    html[data-mp-transparent="on"]:not(:fullscreen) .cm-content,
+    html[data-mp-transparent="on"]:not(:fullscreen) .cm-gutters,
+    html[data-mp-transparent="on"]:not(:fullscreen) .mp-zoom-wrap,
+    html[data-mp-transparent="on"]:not(:fullscreen) #editor {
       background-color: transparent !important;
       background-image: none !important;
     }
