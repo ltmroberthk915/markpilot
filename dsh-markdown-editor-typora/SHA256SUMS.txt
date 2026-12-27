@@ -1,1 +1,1 @@
-46ff51c62a4ee18d7df46705f1a067bf404498dc0af19616c08e87c404e349e2  dsh-markdown-editor-typora-2.1.25.tgz
+e29005d3a43602be997e02f66a11e1230b59b964a7f5768722dfd2a573318314  dsh-markdown-editor-typora-2.1.26.tgz

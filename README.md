@@ -1,3 +1,9 @@
+# MarkPilot for DSH 2.1.26
+
+在 DeepSeek Harness 0.4 中点击「Markdown」，即可继续编辑当前工作区的文档。工作目录变更后，最近文档和草稿随之切换。远程文件链接交给宿主打开。
+
+[DSH 插件与安装说明](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.26) · [Windows 桌面版 3.8.11](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.11)
+
 # MarkPilot 3.8.11 · DSH 插件 2.1.25
 
 复杂的 Mermaid 流程图现在默认使用 ELK 离线布局。多条连线沿水平和垂直方向排布，圆角节点和中文标签随明暗主题切换。已有文档仍可指定 Dagre。

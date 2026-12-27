@@ -1,3 +1,9 @@
+# MarkPilot for DSH 2.1.26
+
+Open Markdown in DeepSeek Harness 0.4 to resume editing in the active workspace. Recent documents and drafts follow directory changes. Remote links open in the host's file viewer.
+
+[DSH plugin and installation guide](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.1.26) · [Windows desktop 3.8.11](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.11)
+
 # MarkPilot 3.8.11 · DSH plugin 2.1.25
 
 Read complex Mermaid flowcharts with offline ELK layout, right-angle connectors and theme-aware labels. Zoom with the mouse wheel and drag to pan. Existing diagrams can still request Dagre. Desktop HTML and PDF exports keep the same layout.
