@@ -2199,7 +2199,14 @@ export function createHost(options = {}) {
           policy = await options.sandboxPolicy?.()?.resolve(session ? {session} : {});
           if (!policy?.mode) throw codedError('FS_SANDBOX_DENIED', 'Cannot resolve filesystem policy for this tool call');
         }
-        invocation = {signal: execution?.signal, cwd: policy?.workspaceRoot ?? session?.header?.cwd, policy};
+        // DSH 0.4 records workspace-root/change in a projection. The original
+        // header stays unchanged. Never resolve a remote path on the local FS.
+        const directory = session && getService('workingDirectory');
+        if (directory?.host?.(session)?.id) {
+          throw codedError('FS_REMOTE_HOST', '远程主机上的文件请使用宿主的远程文件工具。');
+        }
+        const cwd = policy?.workspaceRoot ?? directory?.get?.(session) ?? session?.header?.cwd;
+        invocation = {signal: execution?.signal, cwd, policy};
         invocation.signal?.throwIfAborted();
       }
       switch (endpoint) {

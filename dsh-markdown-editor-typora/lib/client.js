@@ -1,4 +1,4 @@
-// dsh-markdown-editor-typora 客户端半边（DSH 0.2.1 契约版）：右侧栏 tab 类型 + iframe 编辑面壳。
+// dsh-markdown-editor-typora 客户端半边（DSH 0.2–0.4）：右侧栏 tab 类型 + iframe 编辑面壳。
 //
 // 架构（见 README.md）：引擎在 iframe 里跑构建好的 CM6 核心，
 // 本文件只做 DSH 皮/桥：
@@ -420,6 +420,9 @@ function applyMirrorDelta(mirror,event){
       try {
         if (typeof address !== "string" || !address.startsWith(FILE_ADDRESS_PREFIX)) return undefined;
         const end = address.search(/[?#]/);
+        // Host-qualified files belong to the native remote provider.
+        if (address[end] === "?" && address.slice(end + 1).split("#", 1)[0].split("&")
+          .some(pair => decodeURIComponent(pair.split("=", 1)[0]) === "host")) return undefined;
         const body = address.slice(FILE_ADDRESS_PREFIX.length, end === -1 ? undefined : end);
         const segments = body.split("/");
         const scope = segments.shift();
@@ -460,7 +463,7 @@ function applyMirrorDelta(mirror,event){
 
     /** 用 session cwd 把相对路径并成绝对路径（纯字符串运算，不碰 fs 服务）。 */
     function absolutePath(path, cwd) {
-      if (isAbsolutePath(path) || !cwd) return String(path).replace(/\\/g, "/");
+      if (isAbsolutePath(path) || path.startsWith("\\\\") || !cwd) return String(path).replace(/\\/g, "/");
       const c = String(cwd).replace(/[\\/]+$/, "");
       return (c + "/" + path).replace(/\\/g, "/");
     }
@@ -3411,8 +3414,12 @@ function applyMirrorDelta(mirror,event){
         patterns: ["**/*.md", "**/*.markdown"].map(glob => FILE_ADDRESS_PREFIX + glob)
           .concat(FILE_ADDRESS_PREFIX + "session/**", FILE_ADDRESS_PREFIX + "absolute/**"),
         priority: "extension",
-        canOpen: (address) => !remoteIdeOpen && /\.(md|markdown)$/i.test(parseFileAddress(address)?.path || "")
-          && readSettings(window.localStorage).passiveOpenMode !== "native",
+        canOpen: (address) => {
+          const file = parseFileAddress(address);
+          return !remoteIdeOpen && /\.(md|markdown)$/i.test(file?.path || "")
+            && (!file.sessionId || !sessionInfo(file.sessionId).remote)
+            && readSettings(window.localStorage).passiveOpenMode !== "native";
+        },
         title: (address) => {
           const parsed = parseFileAddress(address);
           return parsed ? basenameOf(parsed.path) : "Markdown";
@@ -3472,14 +3479,61 @@ function applyMirrorDelta(mirror,event){
       try { return typeof document !== "undefined" && document.visibilityState === "hidden"; } catch (e) { return false; }
     }
 
-    function currentCwd(sessionId) {
-      try {
-        const sessions = SessionsBridge.getSessions && SessionsBridge.getSessions();
-        const byId = sessions && sessions.list && sessions.list.getSnapshot && sessions.list.getSnapshot().byId;
-        return byId && byId[sessionId] ? byId[sessionId].cwd : undefined;
-      } catch (e) {
-        return undefined;
-      }
+    function optional(read) {
+      try { return read(); } catch { return undefined; }
+    }
+
+    function hostSnapshot(store) {
+      return optional(() => store?.getSnapshot?.());
+    }
+
+    function sessionServices() {
+      return optional(() => SessionsBridge.getSessions?.());
+    }
+
+    function hostService(name) {
+      return optional(() => docsCtx?.get?.(name));
+    }
+
+    function localDirectory(value) {
+      return typeof value === "string" && !value.includes("\0") &&
+        (isAbsolutePath(value) || value.startsWith("\\\\")) ? value : undefined;
+    }
+
+    // DSH mainFolder, but only for a unique owner of this session.
+    function memberDirectory(id) {
+      const projects = hostService("workspaces");
+      const items = hostSnapshot(projects?.list)?.items;
+      if (!Array.isArray(items)) return;
+      const matches = items.filter(item => Array.isArray(item?.sessionIds) && item.sessionIds.includes(id));
+      if (matches.length !== 1) return;
+      const project = matches[0];
+      const environments = hostSnapshot(projects.environments);
+      const env = project.defaultEnvironmentId && Array.isArray(environments)
+        ? environments.find(row => row?.environmentId === project.defaultEnvironmentId) : null;
+      const resource = env?.resources?.[0];
+      if (resource?.kind && resource.kind !== "dir") return;
+      return localDirectory(resource?.path ?? project.path);
+    }
+
+    function sessionInfo(id, sessions = sessionServices(), list = hostSnapshot(sessions?.list)) {
+      const row = list?.byId?.[id];
+      const binding = optional(() => sessions?.binding?.(id));
+      const session = binding?.sessionId && binding.sessionId !== id ? null : binding?.session;
+      const face = key => optional(() => session?.projections?.faceOf?.(key));
+      const host = face("workingDirectoryHost"), directory = face("workingDirectory");
+      const remote = !!(hostSnapshot(host) ?? row?.projectionValues?.workingDirectoryHost)?.id;
+      return {row, session, host, directory, remote};
+    }
+
+    function currentCwd(id, info) {
+      if (!id) return;
+      const {session, row, directory, remote} = info || sessionInfo(id);
+      if (remote) return;
+      return localDirectory(hostSnapshot(directory)) ||
+        localDirectory(row?.projectionValues?.workingDirectory) ||
+        localDirectory(optional(() => session?.workingDirectory?.())) ||
+        localDirectory(hostSnapshot(session)?.cwd) || localDirectory(row?.cwd) || memberDirectory(id);
     }
 
     async function api(endpoint, payload, options) {
@@ -7103,21 +7157,19 @@ const __test = {
       return null;
     }
 
-    /** 当前可见会话：uiWorkspace 选择优先，其次 uiSession 当前绑定。 */
-    function currentConversationSessionId() {
-      try {
-        var service = workspaceService || (docsCtx && typeof docsCtx.get === "function" ? docsCtx.get("uiWorkspace") : null);
-        var selected = service && service.selection && typeof service.selection.getSnapshot === "function"
-          ? service.selection.getSnapshot() : null;
-        if (selected && selected.sessionId) return selected.sessionId;
-      } catch (e) { /* 旧宿主没有 uiWorkspace */ }
-      try {
-        var ui = docsCtx && typeof docsCtx.get === "function" ? docsCtx.get("uiSession") : null;
-        var cur = ui && ui.adapter && ui.adapter.current && typeof ui.adapter.current.getSnapshot === "function"
-          ? ui.adapter.current.getSnapshot() : null;
-        if (cur && cur.key) return cur.key;
-      } catch (e) { /* 旧宿主没有 uiSession */ }
-      return "";
+    // uiSession.current follows mainView in 0.4. Never target a retained
+    // recentView, sidebar tab or document owner when sending selections.
+    function currentConversationSessionId(list = hostSnapshot(sessionServices()?.list)) {
+      const selected = hostSnapshot((workspaceService || hostService("uiWorkspace"))?.selection)?.sessionId;
+      const current = hostSnapshot((hostService("uiSession") || hostUiSession)?.adapter?.current)?.key;
+      const rows = list?.byId;
+      if (rows) {
+        if (current && (!selected || selected === current) && rows[current]?.retainedBy?.mainView > 0) return current;
+        const main = Object.keys(rows).filter(id => rows[id]?.retainedBy?.mainView > 0);
+        if (main.length === 1) return main[0];
+        if (main.length > 1) return main.includes(selected) ? selected : "";
+      }
+      return selected || current || "";
     }
 
     /**
@@ -7191,6 +7243,8 @@ const __test = {
     async function ensureConversationSession() {
       var current = currentConversationSessionId() || workspaceContext().sessionId;
       if (current) return current;
+      // Multiple main views in transition: do not create another session.
+      if (Object.values(hostSnapshot(sessionServices()?.list)?.byId || {}).some(row => row?.retainedBy?.mainView > 0)) return "";
       var ui = docsCtx && typeof docsCtx.get === "function" ? docsCtx.get("uiWorkspace") : null;
       var workspaces = docsCtx && typeof docsCtx.get === "function" ? docsCtx.get("workspaces") : null;
       if (!ui || !workspaces || typeof ui.connectWorkspace !== "function") return "";
@@ -7203,11 +7257,7 @@ const __test = {
         if (!item || !item.workspaceId) continue;
         if (context.key && workspaceKey(item.path) === context.key) { target = item; break; }
       }
-      if (!target) {
-        for (var j = 0; j < items.length; j += 1) {
-          if (items[j] && items[j].workspaceId) { target = items[j]; break; }
-        }
-      }
+      if (!target && !context.key && items.length === 1 && items[0]?.workspaceId) target = items[0];
       if (!target) return "";
       var id = "";
       try { id = await ui.connectWorkspace(target.workspaceId); } catch (e) { return ""; }
@@ -7431,13 +7481,14 @@ const __test = {
       var key=root+parts.join("/");
       return windows ? key.toLowerCase() : key;
     }
-    function workspaceContext() {
-      try {
-        var service=workspaceService || docsCtx?.get?.("uiWorkspace");
-        var id=service?.selection?.getSnapshot?.()?.sessionId || "";
-        var cwd=id ? currentCwd(id) : "";
-        return { sessionId:id, cwd:cwd||"", key:workspaceKey(cwd) };
-      } catch(e) { return {sessionId:"",cwd:"",key:""}; }
+    function workspaceContext(watch) {
+      const sessions = sessionServices();
+      const list = hostSnapshot(sessions?.list);
+      const sessionId = currentConversationSessionId(list);
+      const info = sessionId ? sessionInfo(sessionId, sessions, list) : null;
+      watch?.(info);
+      const cwd = currentCwd(sessionId, info) || "";
+      return {sessionId, cwd, key:workspaceKey(cwd), remote:!!info?.remote};
     }
     function workspaceMessage(message) {
       workspaceNotice = String(message == null ? "" : message);
@@ -7924,7 +7975,12 @@ const __test = {
       var cfg=readSettings(window.localStorage);
       // 自动恢复（切会话/切目录）必须尊重显式关闭；显式点 Markdown 仍可打开工作台。
       if (auto && cfg.enabled !== true) return;
-      if (!context.sessionId || !context.key) { if(!auto) workspaceMessage("请先选择有工作目录的会话。"); return; }
+      if (!context.key || !context.sessionId) {
+        if (auto) return;
+        if (context.remote) return workspaceMessage("当前会话使用远程主机，请在宿主的文件面板中打开远程文档。");
+        if (!context.sessionId) return workspaceMessage("请在左侧工作区打开一个会话，再点击 Markdown。");
+        return waitForWorkspace(context.sessionId);
+      }
       const {current, signal} = beginDocumentNavigation(context, {auto});
       if (!current()) return;
       try {
@@ -7936,7 +7992,7 @@ const __test = {
         };
         // 这个工作目录上次是被 × 关掉的：会话再被点开时不弹回来。
         if (auto && (cfg.passiveOpenMode === "native" || cfg.passiveOpenMode === "sidebar" || workspaceAutoOpenSuppressed(context.key))) { await tuckAway(); return; }
-        var mode=auto ? "recent" : cfg.workspaceOpenMode, entry=null;
+        var mode=auto ? "recent" : cfg.workspaceOpenMode, entry=null, paths;
         if (mode==="recent") {
           var pending=pendingWorkspaceDraft(context);
           if (pending && pending.draft?.id && workspaceKey(pending.draft.cwd)===context.key) entry=pending;
@@ -7944,7 +8000,7 @@ const __test = {
             var result=await api("docs/recent",{op:"list",workspace:context.cwd}, {signal});
             if (!current()) return;
             if (!result.ok) throw new Error(result.error?.message || "无法读取最近文档");
-            var paths=result.value?.items || [];
+            paths=result.value?.items || [];
             if (paths.length) entry={path:paths[0],address:absoluteFileAddress(paths[0]),workspace:context.cwd,sessionId:context.sessionId};
             else if (auto) {
               // 该工作目录没有上次打开的文档：不弹文件列表、不建空白稿，只把上个目录的文档收起。
@@ -7961,6 +8017,8 @@ const __test = {
             entry={path:path,address:absoluteFileAddress(path),workspace:context.cwd,sessionId:context.sessionId,draft:{id:id,cwd:context.cwd}};
           }
         }
+        // A recovered draft belongs to the folder, not its previous conversation.
+        if (entry?.draft) entry = {...entry, sessionId:context.sessionId, workspace:context.cwd};
         const owner = entry && editorSurfaces.get(surfaceKey(entry.sessionId, entry.path));
         if (owner?.sidebar) {
           if (!auto) showExistingEditor(owner);
@@ -7997,6 +8055,7 @@ const __test = {
         if (entry.draft && !pendingWorkspaceDraft(context,entry)) throw new Error("无法保留空白草稿，请检查本机存储空间。");
         // 明确关闭可能发生在 await 期间（recent 查询/离开守卫）；自动路径落地前重验。
         if (auto && readSettings(window.localStorage).enabled !== true) return;
+        if (!docsModeOn) recentSeed = paths ? {entry, paths} : null;
         workbenchDoc=entry; workspaceNotice=""; docsModeOn=true; clearClosedOverlayKeys();
         setWorkspaceAutoOpenSuppressed(context.key,false);
         enableWorkbench(); bumpOverlay();
@@ -8046,6 +8105,7 @@ const __test = {
           setWorkbenchParked(false);
         }
         var wctx = workspaceContext();
+        if (wctx.remote) return false;
         if (mode === "sidebar") {
           const navigation = beginDocumentNavigation(wctx);
           if (!navigation.current()) return false;
@@ -8073,7 +8133,7 @@ const __test = {
         if (manualFilePicker) {
           var context = workspaceContext();
           var tree = target.closest?.("[data-files-navigator][data-files-root]");
-          if (!tree || manualFilePicker.intent !== workspaceIntent || manualFilePicker.sessionId !== context.sessionId) {
+          if (context.remote || !tree || manualFilePicker.intent !== workspaceIntent || manualFilePicker.sessionId !== context.sessionId) {
             manualFilePicker = null;
           } else {
             var fileButton = target.closest?.('li[data-files-entry="file"][data-files-path] > div > button');
@@ -8082,7 +8142,9 @@ const __test = {
             manualFilePicker = null;
             var relative = fileButton.closest("li[data-files-path]").getAttribute("data-files-path");
             if (!/\.(md|markdown)$/i.test(relative)) return;
-            var filePath = absolutePath(relative.replace(/\\/g, "/"), tree.getAttribute("data-files-root"));
+            const root = tree.getAttribute("data-files-root");
+            if (!context.key || workspaceKey(root) !== context.key) return;
+            var filePath = absolutePath(relative.replace(/\\/g, "/"), root);
             manualNarrowLayout = true;
             narrowIdeToggle = document.querySelector?.("[data-rw-ide-toggle]:enabled");
             const mode = readSettings(window.localStorage).passiveOpenMode;
@@ -8298,8 +8360,62 @@ const __test = {
       return function () { try { document.removeEventListener("click", onClick, true); } catch (e) { /* 忽略 */ } };
     }
 
+    // A newly created or restored session can arrive before its summary.
+    // Resume the original click on a store update, without polling or making a
+    // session. Invalidating the navigation also invalidates its late result.
+    let waitingWorkspace = null, notifyWorkspace = null;
+    function waitForWorkspace(id) {
+      waitingWorkspace?.cancel();
+      const intent = ++workspaceIntent;
+      const signal = navigationLayout()?.beginNavigation?.();
+      return new Promise(resolve => {
+        const finish = next => {
+          clearTimeout(timer);
+          signal?.removeEventListener?.("abort", cancel);
+          if (waitingWorkspace?.cancel === cancel) waitingWorkspace = null;
+          resolve(next?.());
+        };
+        const cancel = () => finish();
+        const resume = (now, expired = false) => {
+          if (intent !== workspaceIntent || now.sessionId !== id || signal?.aborted) {
+            cancel();
+            return false;
+          }
+          if (!now.key && !now.remote && !expired) return false;
+          finish(() => now.key || now.remote ? openWorkspace(now)
+            : workspaceMessage("未找到此会话的工作目录。请在左侧工作区打开项目会话后重试。"));
+          return true;
+        };
+        const timer = setTimeout(() => resume(workspaceContext(), true), 1600);
+        waitingWorkspace = {cancel, resume};
+        signal?.addEventListener?.("abort", cancel, {once:true});
+        const sessions = sessionServices();
+        if (sessions?.refreshProjections) {
+          Promise.resolve(optional(() => sessions.refreshProjections(id))).then(() => {
+            if (waitingWorkspace?.resume === resume) {
+              if (notifyWorkspace) notifyWorkspace();
+              else resume(workspaceContext());
+            }
+          }, () => {});
+        }
+      });
+    }
+
     function installWorkspaceNavigation(ctx) {
-      var stops=[], disposed=false, queued=false, previous=null;
+      let disposed=false, queued=false, previous=null, lastReady=null, reapply;
+      const stops = new Set();
+      const subscribe = store => {
+        const stop = optional(() => store?.subscribe?.(observe));
+        return typeof stop === "function" ? stop : () => {};
+      };
+      let watched = [], unwatch = [];
+      function watchDirectory(info) {
+        const faces = [info?.directory, info?.host];
+        if (faces.every((face,i) => face === watched[i])) return;
+        unwatch.forEach(stop => stop());
+        watched = faces;
+        unwatch = faces.map(subscribe);
+      }
       // 侧栏展开也更新 panelInfo。只在切换主面板时作废旧请求，离开再返回也算切换。
       const panelStore = navigationLayout()?.panelInfo;
       let panelId = panelStore?.getSnapshot?.()?.activePanelId;
@@ -8307,6 +8423,7 @@ const __test = {
         const next = panelStore.getSnapshot().activePanelId;
         if (next === panelId) return;
         panelId = next;
+        waitingWorkspace?.cancel();
         ++workspaceIntent;
         manualFilePicker = null;
       });
@@ -8314,32 +8431,64 @@ const __test = {
         if(disposed || queued)return; queued=true;
         Promise.resolve().then(()=>{
           queued=false;if(disposed)return;
-          var now=workspaceContext();
-          if(!now.sessionId || !now.key)return;
-          if(!previous){previous=now;return;}
-          if(now.sessionId===previous.sessionId){previous=now;return;}
-          var changed=now.key!==previous.key; previous=now;
-          ++workspaceIntent; bumpOverlay();
-          const restore = changed && readSettings(window.localStorage).workspaceSwitchMode !== "keep"
+          const now=workspaceContext(watchDirectory);
+          const same = previous && previous.sessionId === now.sessionId &&
+            previous.key === now.key && previous.remote === now.remote;
+          const before = lastReady;
+          if (now.key) lastReady = now;
+          const initial = !previous;
+          previous = now;
+          if (waitingWorkspace?.resume(now) || initial || same) return;
+          ++workspaceIntent;
+          manualFilePicker = null;
+          bumpOverlay();
+          if (!now.key || !before) return;
+          const restore = now.key !== before.key && readSettings(window.localStorage).workspaceSwitchMode !== "keep"
             ? openWorkspace(now, {auto:true}) : undefined;
           const expected = workspaceIntent;
           Promise.resolve(restore).then(() => {
             if (!disposed && expected === workspaceIntent && workspaceContext().sessionId === now.sessionId) adoptOpenNativeDocs();
           });
-          setTimeout(function(){ try { if (typeof window.__mpReapplyHandles === "function") window.__mpReapplyHandles(); } catch (e) { /* 忽略 */ } }, 420);
+          clearTimeout(reapply);
+          reapply = setTimeout(() => optional(() => window.__mpReapplyHandles?.()), 420);
         });
       }
-      const bind=(c)=>{
-        if(disposed)return;
-        workspaceService=c.uiWorkspace;
-        for(var stop of stops)stop();stops=[];
-        for(var store of [c.uiWorkspace?.selection,c.sessions?.list])if(store?.subscribe)stops.push(store.subscribe(observe));
-        observe();
-        return ()=>{for(var stop of stops)stop();stops=[];};
+      // These services can load in any order. Never gate list observation on
+      // the optional uiWorkspace service, or retain subscriptions after HMR.
+      function bind(name, stores) {
+        const attach = scope => {
+          if (disposed) return;
+          const service = scope?.[name] || hostService(name);
+          if (!service) return;
+          if (name === "uiWorkspace") workspaceService = service;
+          const release = stores(service).map(subscribe);
+          const stop = () => {
+            if (!stops.delete(stop)) return;
+            release.forEach(fn => fn());
+            if (workspaceService === service) workspaceService = null;
+          };
+          stops.add(stop);
+          observe();
+          return stop;
+        };
+        if (ctx?.inject) ctx.inject([name], attach);
+        else attach(ctx);
+      }
+      notifyWorkspace = observe;
+      bind("sessions", s => [s.list]);
+      bind("uiWorkspace", ui => [ui.selection]);
+      bind("uiSession", ui => [ui.adapter?.current]);
+      bind("workspaces", projects => [projects.list, projects.environments]);
+      return () => {
+        disposed = true;
+        if (notifyWorkspace === observe) notifyWorkspace = null;
+        ++workspaceIntent;
+        waitingWorkspace?.cancel();
+        clearTimeout(reapply);
+        stopPanel?.();
+        unwatch.forEach(stop => stop());
+        stops.forEach(stop => stop());
       };
-      if(ctx?.inject)ctx.inject(["uiWorkspace","sessions"],bind);
-      else bind({uiWorkspace:ctx?.get?.("uiWorkspace"),sessions:ctx?.get?.("sessions")});
-      return ()=>{disposed=true;++workspaceIntent;stopPanel?.();for(var stop of stops)stop();};
     }
 
     /** 让浮层舞台重画（docsMode 变化时用；沿用文档订阅通道）。 */
@@ -8349,6 +8498,7 @@ const __test = {
 
     function closeDocsWorkbench() {
       ++workspaceIntent; workspaceNotice="";
+      recentSeed = null;
       manualNarrowLayout = false;
       narrowIdeToggle = null;
       docsModeOn = false;
@@ -8357,35 +8507,27 @@ const __test = {
       if (typeof layoutReapply === "function") layoutReapply();
     }
 
-    /** 最近列表来自宿主（与 EXE 共用 recents.json）；返回 {path, address} 数组。 */
-    function readRecentDocs(cb, workspace) {
-      var done = typeof cb === "function" ? cb : function () {};
-      fetch(API_BASE + "docs/recent", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ op: "list", workspace:workspace || undefined }),
-      }).then(function (r) { return r.json(); })
-        .then(function (res) {
-          var items = (res && res.ok && res.value && Array.isArray(res.value.items)) ? res.value.items : [];
-          done(items.map(function (p) { return { path: String(p), address: absoluteFileAddress(p) }; }));
-        })
-        .catch(function () { done([]); });
+    // Consume the list already fetched for initial navigation once. On open
+    // or save, the host returns the new ordered list in its push receipt.
+    let recentSeed = null, recentSequence = 0;
+    const recentListeners = new Set();
+    function recentEntries(paths) {
+      return paths.map(path => ({path, address:absoluteFileAddress(path)}));
     }
 
-    /** 记一条最近：交给宿主置顶并落盘（失败静默，不影响编辑）。 */
     function recordRecentDoc(parsed, sessionId, workspace) {
-      try {
-        if (!parsed || !parsed.path) return;
-        setWorkspaceAutoOpenSuppressed(workspaceKey(workspace || ""), false);
-        fetch(API_BASE + "docs/recent", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ op: "push", path: parsed.path, sessionId: sessionId || "", scope: parsed.scope, workspace:workspace || undefined }),
-        }).catch(function (e1) { mpWarn("record-recent", "recording the recent document failed", e1); });
-      } catch (e) { /* 忽略 */ }
+      if (!parsed?.path) return;
+      const key = workspaceKey(workspace);
+      setWorkspaceAutoOpenSuppressed(key, false);
+      const sequence = ++recentSequence;
+      api("docs/recent", {op:"push", path:parsed.path, sessionId:sessionId || "",
+        scope:parsed.scope, workspace:workspace || undefined}).then(res => {
+        if (!key || !res?.ok || !Array.isArray(res.value?.items)) return;
+        for (const notify of recentListeners) notify(key, sequence, res.value.items);
+      }).catch(error => mpWarn("record-recent", "recording the recent document failed", error));
     }
 
-        /** 原生路径 → dsh-resource 绝对地址（段级 encode，与 parseFileAddress 对称）。 */
+    /** 原生路径 → dsh-resource 绝对地址（段级 encode，与 parseFileAddress 对称）。 */
     function absoluteFileAddress(nativePath) {
       var p = String(nativePath || "").replace(/\\/g, "/");
       if (!p) return "";
@@ -8563,14 +8705,30 @@ const __test = {
       var noticeUnit = React.useState("");
       var notice = workspaceNotice || noticeUnit[0], setNotice = noticeUnit[1];
 
-      var listEpoch = React.useRef(0);
-      var loadRecents = React.useCallback(function () {
-        var request=++listEpoch.current;
-        readRecentDocs(function (items) {
-          if(request===listEpoch.current && workspaceContext().key===context.key)setRecents(items);
-        }, context.cwd);
+      React.useEffect(() => {
+        setBusy(false);
+        setNotice("");
+        const seed = recentSeed;
+        recentSeed = null;
+        if (!context.key) { setRecents([]); return; }
+        let latest = ++recentSequence;
+        const update = (key, sequence, paths) => {
+          if (sequence < latest || key !== context.key || workspaceContext().key !== key) return;
+          latest = sequence;
+          setRecents(recentEntries(paths));
+        };
+        recentListeners.add(update);
+        if (seed && seed.entry === active && workspaceKey(active.workspace) === context.key) {
+          setRecents(recentEntries(seed.paths));
+        } else {
+          setRecents([]);
+          const request = latest;
+          api("docs/recent", {op:"list", workspace:context.cwd}).then(res => {
+            if (res?.ok && Array.isArray(res.value?.items)) update(context.key, request, res.value.items);
+          }).catch(error => mpWarn("list-recent", "reading recent documents failed", error));
+        }
+        return () => { latest = Infinity; recentListeners.delete(update); };
       }, [context.key]);
-      React.useEffect(function () { setRecents([]);setBusy(false);setNotice("");loadRecents();return ()=>{++listEpoch.current;}; }, [context.key]);
 
       var toggleCollapsed = function () {
         var next = !collapsed;
@@ -8600,7 +8758,6 @@ const __test = {
             setName("");
             void chooseWorkbenchDoc({...entry, workspace:context.cwd, sessionId:context.sessionId}, {navigation});
             setNotice("已创建：" + String(value.displayPath || value.path || ""));
-            loadRecents();
           })
           .catch(function (e) {
             if(!current())return;
@@ -9024,7 +9181,10 @@ const __test = {
       var native = parseFileAddress(tab && tab.contentId);
       if (!native) return null;
       var sid = native.sessionId || sessionId || "";
-      var cwd = currentCwd(sid) || "";
+      const info = sid && sessionInfo(sid);
+      if (info?.remote) return null;
+      var cwd = currentCwd(sid, info) || "";
+      if (!cwd && !localDirectory(native.path)) return null;
       var path = absolutePath(native.path, cwd);
       if (!path) return null;
       return { path: path, address: absoluteFileAddress(path), workspace: cwd, sessionId: sid };
@@ -10944,6 +11104,10 @@ const __test = {
           const loadSeq = ++doc.loadSeq, pathAtStart = doc.absPath, versionAtStart = doc.lastVersion;
           const ownsLoad = () => alive() && doc.loadSeq === loadSeq && doc.absPath === pathAtStart && doc.lastVersion === versionAtStart;
           try {
+            if (parsed.scope === "session" && (!localDirectory(pathAtStart) ||
+                (!doc.opened && sessionInfo(doc.sessionId).remote))) {
+              throw new Error("无法确认此文件的本地目录，请从宿主文件面板重新打开。");
+            }
             // live:true 只在本机文件上会真正入房（宿主在 join 前核对原生文件与字节基线）；
             // 虚拟/会话投影文件拿不到 live 票，自动走原有单窗口守卫路径。
             let result;
