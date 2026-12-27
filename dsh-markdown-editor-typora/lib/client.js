@@ -3428,8 +3428,11 @@ function applyMirrorDelta(mirror,event){
       };
     }
 
+    const themeViews = new Set();
+    let nativeScheme = null;
     function isDarkTheme() {
       try {
+        if (nativeScheme) return nativeScheme === "dark";
         return !!(typeof document !== "undefined" && document.body && document.body.hasAttribute("data-ds-dark-theme"));
       } catch (e) {
         return false;
@@ -3665,6 +3668,44 @@ function applyMirrorDelta(mirror,event){
       };
     }
 
+    // Only finalized assistant text is eligible. Exclude reasoning, tool data,
+    // abandoned branches and incomplete generations. Remove a single outer
+    // Markdown fence without consuming Markdown's own embedded code fences.
+    function closingMarkdown(tail) {
+      if (!tail?.closing?.finalNode || tail.branchUnavailable || !Array.isArray(tail.closing.blocks)) return "";
+      const text = tail.closing.blocks.filter(b => b.kind === "text" && typeof b.text === "string")
+        .map(b => b.text).join("\n\n");
+      if (!text.trim()) return "";
+      const fence = /^\s*(\x60{3,}|~{3,})(?:markdown|md)[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*\s*$/i.exec(text);
+      return fence && !/^(?:\x60{3,}|~{3,})[ \t]*$/m.test(fence[2]) ? fence[2] : text;
+    }
+
+    const sourceTurns = new Map();
+    function rememberTurn(sessionId,path,turn) {
+      if (!Number.isSafeInteger(turn)) return;
+      const key = surfaceKey(sessionId,path);
+      sourceTurns.delete(key);
+      sourceTurns.set(key,turn);
+      if (sourceTurns.size > 128) sourceTurns.delete(sourceTurns.keys().next().value);
+    }
+    function openLinkedDocument(context,path) {
+      if (!panelSession(hostSidebarRight,context.sessionId) || workspaceContext().key !== context.key) return false;
+      if (nativePanels()) return openPanelDocument(context,path);
+      return openLocalDoc(path);
+    }
+
+    async function createPanelCopy(context,text,turn,draftId=window.crypto.randomUUID()) {
+      if (!text.trim() || context.remote || !context.key || !panelSession(hostSidebarRight,context.sessionId) ||
+          workspaceContext().key !== context.key) throw new Error("请先打开有本地工作目录的会话。");
+      const result = await api("docs/create",{dir:context.cwd,draftId,exactText:text});
+      if (!result?.ok || !result.value?.path || result.value.draftId !== draftId)
+        throw new Error(result?.error?.message || "未取得新文件回执。");
+      const path = result.value.requestedPath || result.value.path;
+      rememberTurn(context.sessionId,path,turn);
+      if (!openLinkedDocument(context,path)) throw new Error("已创建 "+path+"，会话切换后未自动打开。");
+      return path;
+    }
+
     function registerInsertReceipts(ctx) {
       const h = React.createElement;
       const sources = new WeakMap();
@@ -3695,7 +3736,7 @@ function applyMirrorDelta(mirror,event){
         return Array.from(found.values()).sort((a, b) => a.seq - b.seq);
       }
 
-      function ReceiptRow({ receipt, run }) {
+      function ReceiptRow({ receipt, run, origin, turn }) {
         const [undoDone, setUndoDone] = React.useState(Boolean(receipt.undoneAt));
         const [pending, setPending] = React.useState(false);
         const [detail, setDetail] = React.useState(null);
@@ -3730,11 +3771,31 @@ function applyMirrorDelta(mirror,event){
             setPending(false);
           }
         }
+        async function locate() {
+          if (lock.current) return;
+          const ctx = workspaceContext();
+          if (!origin || ctx.sessionId !== origin || !ctx.key || ctx.remote) return setMessage("请在原会话中打开这份文档。");
+          const path = absolutePath(receipt.path,ctx.cwd);
+          lock.current = true; setPending(true);
+          try {
+            rememberTurn(origin,path,turn);
+            if (!openLinkedDocument(ctx,path)) throw new Error("文件面板暂未就绪。");
+            for (let i=0;i<60 && panelSession(hostSidebarRight,origin);i++) {
+              const row = openDocs.get(origin+"\n"+path);
+              const ready = row || Array.from(openDocs.values()).find(r=>r.sessionId===origin && workspaceKey(r.path)===workspaceKey(path));
+              if (ready?.locateGroup && await ready.locateGroup(receipt.groupId)) { setMessage(""); return; }
+              await new Promise(resolve=>setTimeout(resolve,100));
+            }
+            setMessage("文档尚未就绪，请重新定位。");
+          } catch (error) { setMessage(error.message); }
+          finally { lock.current=false; setPending(false); }
+        }
         const undoLabel = undoDone ? "已撤销这次插入" : "撤销这次插入";
         return h("div", { className: "mp-chat-receipt", "data-mp-insert-group": receipt.groupId },
           h("span", { className: "mp-receipt-target", title: receipt.path }, "已插入到 ",
             h("span", {className: "mp-receipt-filename"}, targetLabel(receipt.path))),
           h("span", { className: "mp-receipt-actions" },
+            origin && h("button",{type:"button",disabled:pending || undoDone,onClick:locate},"打开并定位"),
             h("button", { type: "button", disabled: pending, "aria-expanded": detail !== null, onClick: event => activate(false, event) },
               detail === null ? "查看改动" : "收起改动"),
             h("button", { type: "button", title: undoLabel, "aria-label": undoLabel, disabled: pending || undoDone, onClick: event => activate(true, event) },
@@ -3743,7 +3804,7 @@ function applyMirrorDelta(mirror,event){
           message ? h("span", { role: "status" }, message) : null);
       }
 
-      function AnswerAction({ request, endSeq, answerSeq, turn, runReceipt }) {
+      function AnswerAction({ request, endSeq, answerSeq, turn, runReceipt, origin }) {
         const [offer, setOffer] = React.useState(null), [message, setMessage] = React.useState("");
         const busy = React.useRef(false);
         React.useEffect(() => {
@@ -3752,7 +3813,7 @@ function applyMirrorDelta(mirror,event){
           return () => { alive = false; };
         }, [turn, endSeq, answerSeq, request]);
         if (!offer) return null;
-        if (offer.groupId) return h(ReceiptRow, {receipt: offer, run: runReceipt});
+        if (offer.groupId) return h(ReceiptRow, {receipt: offer, run: runReceipt, origin, turn});
         async function write() {
           if (busy.current) return;
           busy.current = true;
@@ -3815,6 +3876,30 @@ function applyMirrorDelta(mirror,event){
           result && h("p", null, result));
       }
 
+      function MarkdownAction({tail,origin}) {
+        const [busy,setBusy] = React.useState(false), [message,setMessage] = React.useState("");
+        const state = React.useRef({});
+        async function open() {
+          const ctx = workspaceContext(), current = state.current;
+          if (current.busy) return;
+          if (!origin || ctx.sessionId !== origin || !ctx.key || ctx.remote) return setMessage("请在原会话的本地工作目录中打开。");
+          current.busy = true; setBusy(true); setMessage("");
+          try {
+            if (current.path && current.key === ctx.key) {
+              if (!openLinkedDocument(ctx,current.path)) throw new Error("文件面板暂未就绪。");
+            } else {
+              if (current.key !== ctx.key) { current.key = ctx.key; current.id = window.crypto.randomUUID(); current.path = ""; }
+              current.path = await createPanelCopy(ctx,closingMarkdown(tail),tail.turn,current.id);
+            }
+          } catch (error) { setMessage(error.message); }
+          finally { current.busy=false; setBusy(false); }
+        }
+        return h("div",{className:"mp-chat-receipt","data-mp-source-turn":tail.turn},
+          h("button",{type:"button",disabled:busy,onClick:open,title:"将这条回复保存为工作目录中的新 Markdown 文件并打开"},
+            busy ? "正在打开…" : state.current.path ? "打开 Markdown" : "新建并打开 Markdown"),
+          message && h("span",{role:"status"},message));
+      }
+
       function InsertTail(props) {
         const roots = props.useToolCalls(String(props.turn.turn));
         const endSeq = props.turn.end?.seq ?? props.seq ?? Infinity;
@@ -3833,11 +3918,15 @@ function applyMirrorDelta(mirror,event){
           }
           return false;
         });
-        if (!rows.length && !candidate && !edit) return null;
-        return h("div", null, edit && h(EditHistory, {key: edit.id || "receipt", receipt: edit, mode: props.editMode, live: props.editLive}),
+        const canOpen = props.originSession && !edit && !tail?.branchUnavailable && tail?.closing?.finalNode &&
+          tail.closing.blocks?.some(b=>b.kind==="text" && typeof b.text==="string" && b.text.trim());
+        if (!rows.length && !candidate && !edit && !canOpen) return null;
+        return h("div", null,
+          canOpen && h(MarkdownAction,{tail,origin:props.originSession,key:props.originSession+":"+tail.closing.finalNode.seq}),
+          edit && h(EditHistory, {key: edit.id || "receipt", receipt: edit, mode: props.editMode, live: props.editLive}),
           candidate && h(AnswerAction, {turn: tail.turn, endSeq: tail.seq, answerSeq: tail.closing.finalNode.seq,
-          request: props.answerRequest, runReceipt: props.runReceipt}), rows.map(receipt => h(ReceiptRow, {
-          key: receipt.groupId, receipt, run: props.runReceipt,
+          origin:props.originSession,request: props.answerRequest, runReceipt: props.runReceipt}), rows.map(receipt => h(ReceiptRow, {
+          key: receipt.groupId, receipt, run: props.runReceipt, origin:props.originSession, turn:props.turn.turn,
         })));
       }
 
@@ -3851,7 +3940,7 @@ function applyMirrorDelta(mirror,event){
           let form;
           try { form = (hostConfigForms || scope.get?.("configForms"))?.get?.("ui-chat"); } catch { /* optional */ }
           return {
-            editLive: liveFor(binding, sessionId),
+            originSession:sessionId, editLive: liveFor(binding, sessionId),
             history: {read, first: () => read()[0], subscribe: callback => source?.subscribe(callback) || (() => {})},
             editMode: {
               expanded: () => !form || form.getSnapshot().value?.transcriptView === "verbose",
@@ -3874,7 +3963,14 @@ function applyMirrorDelta(mirror,event){
         const follow = React.useRef(true);
         React.useLayoutEffect(() => {
           if (body.current && follow.current) body.current.scrollTop = body.current.scrollHeight;
-        }, [value.reasoning]);
+        }, [value.reasoning, value.preview]);
+        if (value.status === "running" && value.preview) {
+          return h("details", {className:"mp-edit-history", open:true, "data-mp-live-edit":value.requestId},
+            h("summary", null, "改写预览 · 生成中" + (value.previewClipped ? " · 已截取开头" : "")),
+            h("pre", {ref:body, style:{maxHeight:"10em",overflow:"auto",whiteSpace:"pre-wrap",overflowWrap:"anywhere"},
+              onScroll:event => { const el=event.currentTarget; follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<8; }
+            }, value.preview));
+        }
         if (!value.reasoning) return value.status === "running"
           ? h("small", {"data-mp-live-edit": value.requestId}, "正在生成修改建议…") : null;
         return h("details", {className:"mp-edit-history", open:true, "data-mp-live-edit":value.requestId},
@@ -4138,7 +4234,7 @@ function layoutClamp(value, lo, hi) {
  * 所以写设置时把布局三字段同步回旧键 —— 两边永远一致，用户之前的配置也不会丢。
  */
 const SETTINGS_KEY = "dsh.markpilot.settings.v1";
-const PASSIVE_OPEN_MODES = ["workbench", "sidebar", "overlay", "native"];
+const PASSIVE_OPEN_MODES = ["dock", "workbench", "sidebar", "overlay", "native"];
 const SETTINGS_CHANGED_EVENT = "dsh-markdown-editor-typora:settings-changed";
 function readAppearance() {
   var storage = null;
@@ -4240,7 +4336,7 @@ function readSettings(storage) {
     workspaceOpenMode: SETTINGS_DEFAULTS.workspaceOpenMode,
     workspaceEmptyMode: SETTINGS_DEFAULTS.workspaceEmptyMode,
     workspaceSwitchMode: SETTINGS_DEFAULTS.workspaceSwitchMode,
-    passiveOpenMode: SETTINGS_DEFAULTS.passiveOpenMode,
+    passiveOpenMode: nativePanels() ? "dock" : SETTINGS_DEFAULTS.passiveOpenMode,
     docsTemplate: SETTINGS_DEFAULTS.docsTemplate,
     transparent: SETTINGS_DEFAULTS.transparent,
     compactChrome: SETTINGS_DEFAULTS.compactChrome,
@@ -4268,6 +4364,7 @@ function readSettings(storage) {
     if (["files", "blank"].includes(s.workspaceEmptyMode)) out.workspaceEmptyMode=s.workspaceEmptyMode;
     if (["follow", "keep"].includes(s.workspaceSwitchMode)) out.workspaceSwitchMode=s.workspaceSwitchMode;
     if (PASSIVE_OPEN_MODES.includes(s.passiveOpenMode)) out.passiveOpenMode=s.passiveOpenMode;
+    if (out.passiveOpenMode === "dock" && !nativePanels()) out.passiveOpenMode = "workbench";
     if (typeof s.docsTemplate === "string") out.docsTemplate = s.docsTemplate;
     if (typeof s.transparent === "boolean") out.transparent = s.transparent;
     if (typeof s.compactChrome === "boolean") out.compactChrome = s.compactChrome;
@@ -5913,7 +6010,8 @@ function mountLayout(ctx, overrides) {
       // 每 250ms 只读一次会话根宽度，变了才重算；文档模式关闭时立刻停掉，不做无谓轮询。
       try {
         var watchLastW = -1;
-        var watchTimer = setInterval(function () {
+        var watchTimer = null;
+        const checkLayoutWidth = function () {
           try {
             if (layoutDisposed) return;
             var on = (typeof docsModeOn !== "undefined" && docsModeOn === true)
@@ -5927,9 +6025,21 @@ function mountLayout(ctx, overrides) {
               engine.requestApply();
             }
           } catch (e) { /* 忽略 */ }
-        }, 250);
-        // Node 测试/无宿主环境不吊住事件循环；浏览器 setInterval 返回数字，无 unref。
-        try { if (watchTimer && typeof watchTimer.unref === "function") watchTimer.unref(); } catch (eU) { /* 忽略 */ }
+        };
+        const syncLayoutTimer = () => {
+          if (!layoutDisposed && (docsModeOn || overlayDoc) && !workbenchParked) {
+            if (!watchTimer) {
+              watchTimer = setInterval(checkLayoutWidth,250);
+              watchTimer?.unref?.();
+            }
+          } else if (watchTimer) {
+            clearInterval(watchTimer);
+            watchTimer = null;
+            watchLastW = -1;
+          }
+        };
+        var stopWidthWatch = subscribeOverlayDoc(syncLayoutTimer);
+        syncLayoutTimer();
       } catch (e) { /* 忽略 */ }
 
       // 订阅宿主 layout 面板状态：右栏开合/面板切换都会改列宽 → 立刻重算
@@ -5998,6 +6108,7 @@ function mountLayout(ctx, overrides) {
       layoutDisposed = true;
       try { if (waiter && waiter.stop) waiter.stop(); } catch (e) { /* 忽略 */ }
       clearInterval(watchTimer);
+      stopWidthWatch?.();
       try { if (win && win.removeEventListener) win.removeEventListener("resize", onLayoutResize); } catch (e) { /* 忽略 */ }
       if (win && win.removeEventListener) {
         win.removeEventListener(SETTINGS_CHANGED_EVENT, syncChrome);
@@ -6428,6 +6539,7 @@ function chainReadingClose(savePromise, release) {
 }
 
 const __test = {
+      panelAddress, nativePanels, closingMarkdown,
   createLiveEditSource,
   editTurnReceipt,
       createArticleForwarder,
@@ -7991,7 +8103,7 @@ const __test = {
           if(current() && leave && leave()) closeDocsWorkbench();
         };
         // 这个工作目录上次是被 × 关掉的：会话再被点开时不弹回来。
-        if (auto && (cfg.passiveOpenMode === "native" || cfg.passiveOpenMode === "sidebar" || workspaceAutoOpenSuppressed(context.key))) { await tuckAway(); return; }
+        if (auto && (cfg.passiveOpenMode === "native" || cfg.passiveOpenMode === "sidebar" || cfg.passiveOpenMode === "dock" || workspaceAutoOpenSuppressed(context.key))) { await tuckAway(); return; }
         var mode=auto ? "recent" : cfg.workspaceOpenMode, entry=null, paths;
         if (mode==="recent") {
           var pending=pendingWorkspaceDraft(context);
@@ -8045,7 +8157,7 @@ const __test = {
           if (current() && check()) {
             closeDocsWorkbench();
             setWorkspaceAutoOpenSuppressed(context.key,false);
-            if (!auto) {
+            if (!auto && cfg.passiveOpenMode !== "dock") {
               manualFilePicker = { sessionId: context.sessionId, intent: workspaceIntent, expandForPicker };
             }
           }
@@ -8055,6 +8167,11 @@ const __test = {
         if (entry.draft && !pendingWorkspaceDraft(context,entry)) throw new Error("无法保留空白草稿，请检查本机存储空间。");
         // 明确关闭可能发生在 await 期间（recent 查询/离开守卫）；自动路径落地前重验。
         if (auto && readSettings(window.localStorage).enabled !== true) return;
+        if (cfg.passiveOpenMode === "dock") {
+          if (!openPanelDocument(context,entry.path)) throw new Error("文档面板暂未就绪，请稍后重试。");
+          if (docsModeOn) closeDocsWorkbench();
+          return;
+        }
         if (!docsModeOn) recentSeed = paths ? {entry, paths} : null;
         workbenchDoc=entry; workspaceNotice=""; docsModeOn=true; clearClosedOverlayKeys();
         setWorkspaceAutoOpenSuppressed(context.key,false);
@@ -8106,6 +8223,7 @@ const __test = {
         }
         var wctx = workspaceContext();
         if (wctx.remote) return false;
+        if (mode === "dock") return openPanelDocument(wctx, path);
         if (mode === "sidebar") {
           const navigation = beginDocumentNavigation(wctx);
           if (!navigation.current()) return false;
@@ -8126,7 +8244,7 @@ const __test = {
         if (typeof ev.button === "number" && ev.button !== 0) return;
         if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
         var target = ev.target;
-        if (!target || target.closest?.("[data-mp-answer-action], [data-mp-insert-group]")) return;
+        if (!target || target.closest?.("[data-mp-answer-action], [data-mp-insert-group]") || target.closest?.(".mp-panel-tools, [data-mp-source-turn]")) return;
         var path = "";
         // The host Files tree doubles as the explicit Markdown picker. Consume
         // one primary file activation only, leaving ordinary Files visits native.
@@ -8968,7 +9086,7 @@ const __test = {
           ["workspaceOpenMode","点击 Markdown 时","按当前会话的工作目录打开。",[["recent","最近打开的 Markdown"],["files","工作目录文件列表"],["blank","新空白 Markdown"]]],
           ["workspaceEmptyMode","没有最近文档时","独立于上方选项，仅在点击 Markdown、且该工作目录没有历史文档时生效；切换会话不会自动弹出。",[["files","工作目录文件列表"],["blank","新空白 Markdown"]]],
           ["workspaceSwitchMode","切换到其他工作目录","同一工作目录内切换会话始终保留当前文档。跨目录时只恢复该目录上次打开的文档；没有历史文档就收起编辑区，需点 Markdown 才按上方规则打开。",[["follow","恢复该目录上次的文档"],["keep","保持当前文档"]]],
-          ["passiveOpenMode","被动打开的文档","适用于新打开的文件链接和文件树标签。左栏 Markdown 仍打开左编右聊工作台。",[["workbench","与点 Markdown 相同"],["sidebar","在右栏用 MarkPilot 编辑"],["overlay","全宽浮层（仅右上角关闭）"],["native","保留宿主侧栏，仅手动打开工作台"]]]
+          ["passiveOpenMode","文档打开方式","宿主多面板支持标签、分栏与浮窗。切换方式后，对新打开的文档生效。",[...(nativePanels() ? [["dock","宿主多面板（推荐）"]] : []),["workbench","左编右聊工作台"],["sidebar","在右栏用 MarkPilot 编辑"],["overlay","全宽浮层（仅右上角关闭）"],["native","保留宿主侧栏，仅手动打开工作台"]]]
         ].map(([key,label,hint,choices])=>h(SettingsField,{key,label,hint},h("select",{value:settings[key],style:settingsInputStyle({}),onChange:e=>save({[key]:e.target.value})},...choices.map(([value,label])=>h("option",{key:value,value},label))))),
         h("div", { style: group }, "文档"),
         h(SettingsField, {
@@ -9089,11 +9207,254 @@ const __test = {
       return null;
     }
     function showExistingEditor(owner) {
-      if (owner.sidebar) return revealSidebarFile(owner.address, owner.sessionId, true);
+      if (owner.sidebar) {
+        if (owner.tabId && hostSidebarRight?.focus && panelSession(hostSidebarRight,owner.sessionId)) {
+          hostSidebarRight.focus(owner.tabId,{reveal:true});
+          return true;
+        }
+        return revealSidebarFile(owner.address, owner.sessionId, true);
+      }
       const editor = document.getElementById("mp-stage")?.querySelector("iframe")?.contentDocument?.querySelector(".cm-content");
       editor?.focus({preventScroll:true});
       return !!editor;
     }
+    function nativePanels(sr = hostSidebarRight) {
+      return !!sr && ["commandTarget","openResource","split","float","dock","focus"].every(k => typeof sr[k] === "function");
+    }
+
+    function panelSession(sr, sessionId) {
+      const current = workspaceContext();
+      return !!sessionId && current.sessionId === sessionId && !current.remote &&
+        (!sr?.mounted?.getSnapshot || sr.mounted.getSnapshot() === sessionId);
+    }
+
+    function panelAddress(context, path) {
+      const root = String(context.cwd || "").replace(/\\/g,"/").replace(/\/+$/, "");
+      const full = absolutePath(path, root);
+      // Use exactly the same resource identity as the Files tab inside this workspace.
+      if (root && workspaceKey(full).startsWith(workspaceKey(root) + "/") &&
+          workspaceKey(full.slice(0, root.length)) === workspaceKey(root) && !full.split("/").includes(".."))
+        return encodeFileAddress(context.sessionId, full).replace(/\/([A-Za-z])%3A\//, "/$1:/");
+      return absoluteFileAddress(full);
+    }
+
+    function openPanelDocument(context, path, target, beside = false) {
+      const sr = hostSidebarRight;
+      if (!nativePanels(sr) || !panelSession(sr,context.sessionId) || context.remote ||
+          !/\.(md|markdown)$/i.test(path) || !isAbsolutePath(path)) return false;
+      if (target && (target.sessionId !== context.sessionId || sr.isTargetCurrent?.(target) === false)) return false;
+      const owner = existingEditor(context.sessionId, path);
+      if (owner) return showExistingEditor(owner);
+      const placement = target?.host === "dock" ? {paneId:target.paneId, preferNewPane:beside} : {};
+      sr.openResource(panelAddress(context,path), {kind:TAB_KIND, ...placement, revealIfOpened:true});
+      return true;
+    }
+
+    function NativeEditor(props) {
+      const tab = props.useTabInfo().tab;
+      const [initial] = React.useState(() => workspaceContext().sessionId);
+      const sessionId = props.sessionId || initial;
+      const panel = React.useMemo(() => workbenchEntryOfNative(tab,sessionId), [sessionId,tab.contentId]);
+      // Do not allocate CM6 for retained tabs before their first visit. Once
+      // visited the host moves the same frame, preserving composition and undo.
+      const [visited,setVisited] = React.useState(tab.visible !== false);
+      React.useEffect(() => { if (tab.visible !== false) setVisited(true); }, [tab.visible]);
+      if (!visited && tab.visible === false) return null;
+      let draft = null;
+      if (panel && /未命名-[\da-f-]+\.md$/i.test(panel.path)) {
+        try {
+          const saved = pendingWorkspaceDraft({key:workspaceKey(panel.workspace)});
+          if (saved?.draft?.id && workspaceKey(saved.path) === workspaceKey(panel.path)) draft = saved.draft;
+        } catch { /* an unreadable index does not authorize creation */ }
+      }
+      return React.createElement(EditorSurface,{...props, panel, sessionId, nativeSidebar:true,
+        useTabInfo:() => ({tab:draft ? {...tab,draft,workspace:panel.workspace} : tab})});
+    }
+
+    const PANEL_CSS = [
+      '.mp-panel-tools{position:relative;display:flex;align-items:center;gap:3px;padding:4px 8px;flex:none;font:12px/1.5 system-ui;color:inherit;border-bottom:1px solid color-mix(in srgb,currentColor 10%, transparent)}',
+      '.mp-panel-tools button{cursor:pointer;color:inherit;white-space:nowrap;background:transparent;border:0;border-radius:5px;padding:4px 7px;font:inherit}',
+      '.mp-panel-tools button:hover,.mp-panel-tools button[aria-expanded=true]{background:color-mix(in srgb,currentColor 10%,transparent)}',
+      '.mp-panel-tools .mp-panel-path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:left}',
+      '.mp-panel-popup{position:absolute;z-index:50;top:100%;left:6px;width:min(410px,calc(100% - 12px));max-height:min(46vh,340px);overflow:auto;border:1px solid color-mix(in srgb,currentColor 14%,transparent);border-radius:10px;padding:6px;background:var(--mp-panel-bg,#fff);box-shadow:0 6px 24px #0002;box-sizing:border-box}',
+      '.mp-panel-popup button{display:block;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis}',
+      '.mp-panel-popup small{display:block;opacity:.72;overflow:hidden;text-overflow:ellipsis;font:11px/1.45 system-ui}',
+      '.mp-panel-popup input{display:block;background:transparent;color:inherit;border-radius:5px;width:100%;border:1px solid color-mix(in srgb,currentColor 25%,transparent);box-sizing:border-box;font:inherit;padding:6px;margin-bottom:4px}',
+      '.mp-panel-tools[data-drag] {outline:2px solid #598af0;outline-offset:-2px}',
+      '@container (max-width:290px){.mp-panel-tools{padding-inline:2px;gap:0}.mp-panel-tools button{padding-inline:4px}}'
+    ].join("\n");
+
+    function PanelTools({frameRef,tabVisible,path,sessionId,tabId,st}) {
+      const h = React.createElement, sr = hostSidebarRight, ref = React.useRef(null);
+      const [menu,setMenu] = React.useState(""), [query,setQuery] = React.useState("");
+      const [rows,setRows] = React.useState([]), [floating,setFloating] = React.useState(false);
+      const target = () => {
+        const t = sr?.commandTarget?.(ref.current);
+        return tabVisible && t?.tabId === tabId && t.sessionId === sessionId &&
+          sr.isTargetCurrent?.(t) !== false && panelSession(sr,sessionId) ? t : null;
+      };
+      const warn = text => st.doc?.panelNotice?.(text);
+      function files(split) {
+        const t = target();
+        if (!t) return;
+        setMenu("");
+        // The host reuses an existing Files tab in the same pane even when
+        // preferNewPane is set. Allocate the destination first in this case.
+        const beside = split && !sr.splitBlock?.(t) && sr.split(t.paneId);
+        const placement = t.host === "dock" ? {paneId:beside || t.paneId} : {};
+        if (split && !beside) warn("当前空间不足或已分栏，改在文件标签中打开。");
+        sr.openTab("files",{...placement,params:{path},revealIfOpened:true});
+      }
+      function move() {
+        const t = target();
+        if (!t) return;
+        setMenu("");
+        setFloating(t.host !== "float");
+        if (t.host === "float") sr.dock(t.paneId);
+        else {
+          const width = Math.min(840,Math.round(window.innerWidth*.75));
+          const height = Math.min(820,Math.round(window.innerHeight*.8));
+          sr.float(t.tabId,{x:window.innerWidth-width-24,y:60,width,height});
+        }
+        sr.focus(t.tabId,{reveal:true});
+        const frame = frameRef.current;
+        const trigger = document.activeElement;
+        window.requestAnimationFrame(() => {
+          if (!frame?.isConnected || frame !== frameRef.current || !target() || sr.active?.()?.id !== t.tabId ||
+              (document.activeElement !== trigger && document.activeElement !== document.body)) return;
+          frame.contentDocument?.querySelector(".cm-content[contenteditable=true]")?.focus({preventScroll:true});
+        });
+      }
+      function open(path, beside=false) {
+        const t = target();
+        if (!t) return;
+        setMenu("");
+        if (!openPanelDocument(workspaceContext(),path,t,beside)) warn("请选择本机的 .md 或 .markdown 文档。");
+      }
+      React.useEffect(() => {
+        if (!tabVisible) { setMenu(""); return; }
+        const sync = () => setFloating(target()?.host === "float");
+        const tint = () => ref.current?.style.setProperty("--mp-panel-bg",isDarkTheme() ? "#26272b" : "#fff");
+        themeViews.add(tint);
+        tint();
+        const frame = frameRef.current;
+        const update = () => requestAnimationFrame(sync);
+        sync();
+        const off = sr?.openTabs?.subscribe?.(update);
+        const observer = typeof ResizeObserver === "function" && new ResizeObserver(sync);
+        if (observer && ref.current) observer.observe(ref.current);
+        const close = e => { if (!ref.current?.contains(e.target)) setMenu(""); };
+        const accept = e => Array.from(e.dataTransfer?.types || []).includes("Files") &&
+          Array.from(e.dataTransfer.items || []).some(item => item.kind === "file" &&
+            (!item.type || /^(text\/(plain|markdown|x-markdown)|application\/octet-stream)$/.test(item.type)));
+        const over = e => {
+          if (!accept(e)) return;
+          e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = "copy";
+          ref.current?.setAttribute("data-drag","");
+        };
+        const leave = () => ref.current?.removeAttribute("data-drag");
+        const drop = e => {
+          leave();
+          const docs = Array.from(e.dataTransfer?.files || []).filter(f => /\.(md|markdown)$/i.test(f.name));
+          if (!docs.length) {
+            if (accept(e)) { e.preventDefault(); e.stopPropagation(); warn("只支持拖入 .md 或 .markdown 文件。"); }
+            return;
+          }
+          e.preventDefault(); e.stopPropagation();
+          const t = target();
+          if (!t) return;
+          const ctx = workspaceContext();
+          for (const f of docs.slice(0,8)) {
+            if (isAbsolutePath(f.path || "")) openPanelDocument(ctx,f.path);
+            else if (f.size > 1024*1024 || docs.length !== 1) warn("网页拖入请每次选择一份不超过 1 MB 的 Markdown。");
+            else if (window.confirm("浏览器无法读取原路径。将「"+f.name+"」作为新文档复制到当前工作目录并打开？"))
+              void f.arrayBuffer().then(bytes => {
+                if (!target() || workspaceContext().key !== ctx.key) return;
+                return createPanelCopy(ctx,new TextDecoder("utf-8",{fatal:true}).decode(bytes));
+              }).catch(error => warn("导入失败，请检查 UTF-8 编码及文件权限。"+error.message));
+          }
+        };
+        const contextMenu = e => {
+          if (e.shiftKey || !e.target?.closest?.(".cm-content") || !target()) return;
+          const selection = frame?.contentDocument?.getSelection();
+          if (!selection || selection.isCollapsed) return;
+          e.preventDefault(); e.stopPropagation();
+          setMenu("selection");
+        };
+        let inner;
+        function bind(node,on) {
+          if (!node) return;
+          for (const [kind,fn] of [["pointerdown",close],["contextmenu",contextMenu],["dragenter",over],["dragover",over],["dragleave",leave],["drop",drop]])
+            node[on ? "addEventListener" : "removeEventListener"](kind,fn,true);
+        }
+        function loaded() { bind(inner,false); inner=frame?.contentWindow; bind(inner,true); }
+        const bar = ref.current;
+        bind(bar,true); loaded(); frame?.addEventListener("load",loaded);
+        document.addEventListener("pointerdown",close,true);
+        return () => {
+          themeViews.delete(tint);
+          off?.(); observer?.disconnect(); bind(inner,false); bind(bar,false);
+          frame?.removeEventListener("load",loaded);
+          document.removeEventListener("pointerdown",close,true);
+        };
+      },[tabVisible,sessionId,tabId,sr]);
+      React.useEffect(() => {
+        if (menu !== "switch") return;
+        let alive = true;
+        const context = workspaceContext();
+        const selected = new Map();
+        for (const row of openDocs.values()) if (row.sessionId === sessionId) selected.set(workspaceKey(row.path),row.path);
+        setRows([...selected.values()]); setQuery("");
+        if (context.key) void api("docs/recent",{op:"list",workspace:context.cwd}).then(r => {
+          if (!alive || !r?.ok) return;
+          for (const p of r.value.items) selected.set(workspaceKey(p),p);
+          setRows([...selected.values()]);
+        }).catch(()=>{ if (alive) warn("无法读取最近文档。"); });
+        return () => { alive=false; };
+      },[menu,sessionId]);
+      const toggle = name => setMenu(menu === name ? "" : name);
+      const matches = rows.filter(p => p.toLowerCase().includes(query.toLowerCase()));
+      const button = (label,fn,props={}) => h("button",{type:"button",onClick:fn,...props},label);
+      return h("div",{className:"mp-panel-tools",ref,role:"toolbar","aria-label":"Markdown 多面板",
+        style:{"--mp-panel-bg":isDarkTheme()?"#26272b":"#fff"},
+        onKeyDown:e => { if (e.key==="Escape" && menu) {e.stopPropagation();setMenu("");ref.current.querySelector("button")?.focus();} },
+        onContextMenu:e => { if (e.target.tagName==="INPUT") return; e.preventDefault();e.stopPropagation();setMenu("actions"); }},
+        h("style",null,PANEL_CSS),
+        button("文件树",()=>files(false),{title:"在宿主文件树中定位当前文档"}),
+        button(basenameOf(path)+"  ▾",()=>toggle("switch"),{title:path,className:"mp-panel-path","aria-label":"切换文档","aria-expanded":menu==="switch"}),
+        button("分栏",()=>files(true),{title:"在旁边打开文件树，选择另一份文档"}),
+        button(floating?"停靠":"浮窗",move),
+        button("···",()=>toggle("actions"),{"aria-label":"文档操作","aria-expanded":menu==="actions"}),
+        menu && h("div",{className:"mp-panel-popup"},
+          menu==="switch" ? h(React.Fragment,null,
+            h("input",{autoFocus:true,value:query,placeholder:"搜索已打开和最近文档，或输入完整路径",onChange:e=>setQuery(e.target.value),
+              onKeyDown:e=>{ if(e.key==="Enter" && !e.nativeEvent.isComposing) {
+                const p=query.trim().replace(/^"|"$/g,"");
+                if (isAbsolutePath(p)) open(p,e.shiftKey); else if(matches[0]) open(matches[0],e.shiftKey);
+              } }}),
+            ...matches.map(p=>button([basenameOf(p),h("small",{key:"dir"},p)],e=>open(p,e.shiftKey),{key:p,title:p+" · Shift 点击尝试分栏"})))
+            : menu==="selection" ? h(React.Fragment,null,
+              button("修改选区…",()=>{setMenu("");st.doc?.selectionAction?.("edit");}),
+              button("引用选区到对话",()=>{setMenu("");st.doc?.selectionAction?.("quote");}),
+              button("复制选区",()=>{setMenu("");frameRef.current?.contentWindow?.focus();frameRef.current?.contentDocument?.execCommand("copy");}))
+            : h(React.Fragment,null,
+              button("切换文档…",()=>toggle("switch")),
+              button("在文件树中定位",()=>files(false)),
+              button("返回来源对话",()=>{
+                setMenu("");
+                const turn = sourceTurns.get(surfaceKey(sessionId,path));
+                const node = target() && Number.isSafeInteger(turn) && document.querySelector('[data-mp-source-turn="'+turn+'"],[data-turn-tail="'+turn+'"]');
+                if (!node) return warn(turn == null ? "当前文档尚未关联来源回复。" : "请在当前对话加载第 "+turn+" 轮回复。");
+                node.scrollIntoView({block:"center"});
+                node.querySelector("button")?.focus({preventScroll:true});
+              }),
+              button("复制文档路径",()=>{setMenu("");void navigator.clipboard.writeText(path).catch(()=>warn("未取得剪贴板权限。"));}),
+              button("引用选区到对话",()=>{setMenu("");st.doc?.selectionAction?.("quote");}),
+              button("修改选区…",()=>{setMenu("");st.doc?.selectionAction?.("edit");}),
+              button(floating?"停靠到侧栏":"移至浮窗",move))));
+    }
+
+
     function EditorSurface(props) {
       const tab = props.useTabInfo().tab;
       const [initialSession] = React.useState(() => workspaceContext().sessionId);
@@ -9111,7 +9472,7 @@ const __test = {
           setOwned(null);
           return () => existing.waiting.delete(released);
         }
-        const owner = {sidebar:!!props.nativeSidebar, address:tab.contentId, sessionId:entry.sessionId, waiting:new Set()};
+        const owner = {sidebar:!!props.nativeSidebar, tabId:tab.id, address:tab.contentId, sessionId:entry.sessionId, waiting:new Set()};
         editorSurfaces.set(key, owner);
         setOwned(key);
         return () => {
@@ -9150,6 +9511,7 @@ const __test = {
         return React.createElement("div", { style: emptyStyle }, "dsh-markdown-editor-typora: useTabInfo unavailable");
       }
       // 布局关闭 ⇒ 旧行为（iframe 仍在这里）
+      if (mode === "dock") return React.createElement(NativeEditor, props);
       if (!enabled || mode === "native" || mode === "sidebar") {
         return React.createElement(EditorSurface, {...props, nativeSidebar:true});
       }
@@ -9623,6 +9985,22 @@ const __test = {
             basename: basenameOf(doc.absPath),
             token: doc.token,
             referencePath: () => doc.referencePath,
+            locateGroup: async groupId => {
+              if (!activeEditor() || doc.composing || doc.pendingApply || !doc.mirror?.continuous) return false;
+              const seq = doc.editSeq, path = doc.absPath;
+              const result = await api("documents.reviewGroups",{sessionId:doc.sessionId,path,groupIds:[groupId]});
+              if (!activeEditor() || doc.absPath !== path || !panelSession(hostSidebarRight,doc.sessionId)) return false;
+              const location = mp208PlanHistoricalLocate(result?.value,0);
+              const inserted = result?.value?.groups?.[0]?.changes?.[0]?.insert;
+              if (!result?.ok || !location.ok || seq !== doc.editSeq || doc.composing || doc.pendingApply ||
+                  !doc.mirror?.continuous || !inserted || materialize(doc.mirror).slice(location.from,location.to) !== inserted) {
+                showNotice("当前正文与这条回执不一致，已打开文件，未移动光标。");
+                return true;
+              }
+              post("cmd",{kind:"reveal",from:location.from,to:location.to});
+              showNotice("已定位到本次插入的第一处修改。");
+              return true;
+            },
             storageError: error => doc.storageError?.(error),
           });
         }
@@ -11814,7 +12192,7 @@ const __test = {
 
         function schedulePoll(delay) {
           clearPoll();
-          if (doc.dead) return;
+          if (doc.dead || doc.tabVisible === false || isDocumentHidden() || doc.untitled) return;
           const wait = typeof delay === "number"
             ? delay
             : nextPollDelay({ healthy: doc.esHealthy, failures: doc.pollFailures, hidden: isDocumentHidden() });
@@ -11825,17 +12203,18 @@ const __test = {
         function pollOnce() {
           doc.pollTimer = null;
           if (doc.dead) return;
-          // 页面隐藏 = 暂停轮询（visibilitychange 恢复）；后台 tab = 降频，回到前台会立刻补一轮。
-          if (isDocumentHidden()) return;
-          if (doc.tabVisible === false) { schedulePoll(POLL_SLOW_MS); return; }
-          if (doc.esHealthy) { schedulePoll(POLL_SLOW_MS); return; }
+          if (isDocumentHidden() || doc.tabVisible === false || doc.esHealthy) return;
+          if (doc.live) { void refreshLiveRoom(); schedulePoll(POLL_SLOW_MS); return; }
           if (doc.dirty || doc.conflict || doc.saving || doc.missing || !doc.opened || !doc.lastVersion) {
             doc.pollFailures = Math.min(3, doc.pollFailures + 1);
             schedulePoll(nextPollDelay({ healthy: false, failures: doc.pollFailures, hidden: false }));
             return;
           }
-          api("stat", { path: doc.absPath }).then((result) => {
-            if (doc.dead) return;
+          const seq = doc.editSeq, version = doc.lastVersion, path = doc.absPath;
+          api("stat", { path }).then((result) => {
+            if (!alive() || doc.tabVisible === false || isDocumentHidden() || path !== doc.absPath ||
+                seq !== doc.editSeq || version !== doc.lastVersion || doc.saving || doc.pendingApply ||
+                doc.dirty || doc.conflict || doc.live || doc.review || doc.composing || doc.applyUnknown) return;
             if (result.ok === true && result.value?.missing === true) { enterMissing(); return; }
             if (result.ok === true && result.value && String(result.value.version) !== String(doc.lastVersion)) {
               void loadFromDisk({ silent: true, reason: "poll" });
@@ -11848,24 +12227,25 @@ const __test = {
         }
 
         function startSse() {
-          if(doc.untitled)return;
+          if(doc.untitled || doc.es || doc.dead || doc.tabVisible === false || isDocumentHidden())return;
           if (typeof EventSource !== "function") { schedulePoll(POLL_FAST_MS); return; }
           try {
             const es = new EventSource(API_BASE + "watch?path=" + encodeURIComponent(doc.absPath));
             doc.es = es;
             es.addEventListener("open", () => {
-              if (doc.dead) return;
+              if (doc.dead || doc.es !== es) return;
               doc.esHealthy = true;
               doc.pollFailures = 0;
               clearPoll();
             });
             es.addEventListener("change", (event) => {
+              if (doc.dead || doc.es !== es) return;
               doc.esHealthy = true;
               doc.pollFailures = 0;
               onExternalEvent(event);
             });
             es.onerror = () => {
-              if (doc.dead) return;
+              if (doc.dead || doc.es !== es) return;
               doc.esHealthy = false;
               schedulePoll(POLL_FAST_MS);
             };
@@ -13213,6 +13593,7 @@ const __test = {
           if (doc.dead || doc.tabVisible === false || (props.inWorkbench && workbenchParked)) return;
           var focusedSurface = event.target?.closest?.("[data-mp-document-surface]");
           if (focusedSurface && focusedSurface !== rootRef.current) return;
+          if (!focusedSurface && props.panel && hostSidebarRight?.active?.()?.id !== tab.id) return;
           if (!focusedSurface && (remoteIdeOpen || event.target?.closest?.("[data-rw-highlight-editor]"))) return;
           if (!focusedSurface && !props.inWorkbench && !workbenchParked
               && document.querySelector?.("#mp-stage [data-mp-document-surface]")?.getClientRects().length) return;
@@ -13225,26 +13606,57 @@ const __test = {
           cleanups.push(() => { try { window.removeEventListener("keydown", onManualShortcut, true); } catch (e) { /* 忽略 */ } });
         } catch (e) { /* 无 window（测试环境） */ }
 
-        // 主题：只观察 body 的 data-ds-dark-theme 属性（不做 DOM 树观察）。
+        // Prefer the shared host subscription. Older clients expose only the body attribute.
         let themeObserver = null;
         try {
-          if (typeof MutationObserver === "function" && document.body) {
+          const repaint = () => post("theme",{dark:isDarkTheme()});
+          themeViews.add(repaint);
+          cleanups.push(() => themeViews.delete(repaint));
+          if (!nativeScheme && typeof MutationObserver === "function" && document.body) {
             themeObserver = new MutationObserver(() => { post("theme", { dark: isDarkTheme() }); });
             themeObserver.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme"] });
           }
         } catch (error) { themeObserver = null; }
 
+        // Park only the disk watcher. The live room, journal, in-flight saves,
+        // review queue and CM6 instance remain owned by the retained tab.
         const onVisibilityChange = () => {
           if (doc.dead) return;
-          if (doc.missing) return;
-          if (isDocumentHidden()) { clearPoll(); return; }
-          // API.md §1.5：窗口重新获焦 → 立即增量交换（不是全文轮询）。
-          if (doc.live) void refreshLiveRoom();
-          schedulePoll(0);
-          if (doc.opened && doc.externalStale && !doc.dirty && !doc.conflict && !doc.saving && doc.tabVisible !== false) {
-            doc.externalStale = false;
-            void loadFromDisk({ silent: true, reason: "visible" });
+          if (!doc.tabVisible || isDocumentHidden()) {
+            clearPoll();
+            const stream = doc.es;
+            doc.es = null;
+            doc.esHealthy = false;
+            stream?.close();
+            return;
           }
+          startSse();
+          if (!doc.opened || doc.untitled) return;
+          if (doc.live) { void refreshLiveRoom(); return; }
+          const path = doc.absPath, version = doc.lastVersion, seq = doc.editSeq;
+          // Recheck even if the new EventSource has already reported healthy.
+          void api("stat",{path}).then(result => {
+            if (!alive() || doc.absPath !== path || doc.lastVersion !== version || doc.editSeq !== seq ||
+                doc.tabVisible === false || isDocumentHidden() || doc.saving || doc.live) return;
+            if (!result?.ok || !result.value) { schedulePoll(POLL_FAST_MS); return; }
+            if (result.value.missing) { enterMissing(); return; }
+            if (doc.missing) exitMissing();
+            if (String(result.value.version) === String(version)) return;
+            if (doc.dirty || doc.conflict || doc.review || doc.pendingApply || doc.composing || doc.applyUnknown) {
+              doc.externalStale = true;
+              if (doc.dirty && !doc.conflict) scheduleExternalVerify();
+              return;
+            }
+            void loadFromDisk({silent:true,reason:"visible"});
+          }).catch(() => schedulePoll(POLL_FAST_MS));
+        };
+        doc.visibilityChanged = onVisibilityChange;
+        doc.panelNotice = showNotice;
+        doc.selectionAction = action => {
+          const inner = frameRef.current?.contentDocument;
+          const button = inner?.getElementById(action === "quote" ? "dsh-md-insert" : "dsh-md-edit");
+          if (!activeEditor() || !button) return showNotice("请先在正文中选取要操作的文字。");
+          button.click();
         };
         try {
           document.addEventListener("visibilitychange", onVisibilityChange);
@@ -13323,11 +13735,9 @@ const __test = {
       React.useEffect(() => {
         const doc = st.doc;
         if (!doc) return;
+        if (doc.tabVisible === tabVisible) return;
         doc.tabVisible = tabVisible;
-        if (tabVisible && !doc.missing && doc.externalStale && !doc.dirty && !doc.conflict && !doc.saving) {
-          doc.externalStale = false;
-          if (typeof doc.reload === "function") void doc.reload({ silent: true, reason: "visible" });
-        }
+        doc.visibilityChanged?.();
       }, [tabVisible]);
 
       if (!parsed) {
@@ -13597,6 +14007,8 @@ const __test = {
         style: { position: "relative", width: "100%", height: "100%", display: "flex", flexDirection: "column", minHeight: 0, containerType: "inline-size", "--mp-rail-inset-left": railInsetLeft + "px", "--mp-rail-inset-right": railInsetRight + "px" },
       },
         h("style", { key: "rail-css" }, RAIL_CSS),
+        props.panel && h(PanelTools, {frameRef, tabVisible, path:doc?.absPath || props.panel.path,
+          sessionId:sessionIdFromProps, tabId:tab.id, st}),
         h("div", {
           className: "mp-rail",
           role: "toolbar",
@@ -14147,6 +14559,46 @@ const __test = {
           log.warn?.("dsh-markdown-editor-typora: effect failed (%s): %s", label, String(error && error.message ? error.message : error));
         }
       };
+
+      runEffect(() => {
+        const theme = get("theme");
+        if (!theme?.getTheme || typeof ctx.on !== "function") return;
+        const applyTheme = value => {
+          const scheme = value?.active?.colorScheme;
+          if (!["light","dark"].includes(scheme)) return;
+          nativeScheme = scheme;
+          for (const repaint of themeViews) repaint();
+        };
+        applyTheme(theme.getTheme());
+        const stop = ctx.on("theme/change",applyTheme);
+        return () => { if (typeof stop === "function") stop(); nativeScheme=null; };
+      }, "MarkPilot theme");
+      runEffect(() => {
+        const svc = get("shortcuts");
+        if (!svc?.register) return;
+        const defaults = {};
+        for (const platform of ["desktop:macos","desktop:windows","desktop:linux","web:macos","web:windows"])
+          defaults[platform]={code:"KeyM",modifiers:["primary","alt"]};
+        return svc.register({id:"markpilot.open",label:()=>"打开 Markdown",aliases:["MarkPilot","Markdown"],
+          defaults,regions:["page","editable"],modals:[],
+          resolve:()=>({status:"handled",run:selectMarkdownWorkspace})});
+      }, "MarkPilot open command");
+      runEffect(() => {
+        if (typeof window.requestIdleCallback !== "function" || !document.head ||
+            window.navigator?.connection?.saveData || !layoutEnabled()) return;
+        const links = [];
+        const id = window.requestIdleCallback(() => {
+          if (isDocumentHidden() || openDocs.size) return;
+          for (const name of ["index.html","cm6/app.css","cm6/app.js"]) {
+            const link = document.createElement("link");
+            link.rel = "prefetch";
+            link.href = FRAME_SRC.replace("index.html",name);
+            document.head.appendChild(link);
+            links.push(link);
+          }
+        });
+        return () => { window.cancelIdleCallback?.(id); for (const link of links) link.remove(); };
+      }, "MarkPilot idle prefetch");
 
       runEffect(() => registerInsertReceipts(ctx), "MarkPilot insertion receipts");
 

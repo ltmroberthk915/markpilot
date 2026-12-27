@@ -108,6 +108,23 @@ function chunks(text) {
   return parts;
 }
 
+// Keep separators on the preceding paragraph so every subset of decisions
+// preserves the Markdown boundary. A blank line inside a fence is content.
+function paragraphs(text) {
+  const spans = protectedSpans(text);
+  const parts = [];
+  let start = 0, span = 0;
+  for (const match of text.matchAll(/\r?\n(?:[ \t]*\r?\n)+/g)) {
+    while (spans[span]?.to <= match.index) span++;
+    const end = match.index + match[0].length;
+    if (spans[span]?.from < end || end === text.length) continue;
+    parts.push(text.slice(start, end));
+    start = end;
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 function rewrite(text, edits) {
   let pos = 0,
     out = '';
@@ -154,8 +171,12 @@ function plan(text, ranges) {
       before,
       g.ranges.map((r) => ({ from: r.from - g.from, to: r.to - g.from, insert: r.replacement })),
     );
-    const a = chunks(before),
-      b = chunks(after);
+    const paragraphsA = paragraphs(before), paragraphsB = paragraphs(after);
+    // Avoid pairing sentences from different paragraphs even when both
+    // paragraphs change sentence counts in opposite directions.
+    const multi = paragraphsA.length > 1 || paragraphsB.length > 1;
+    const a = multi ? paragraphsA : chunks(before),
+      b = multi ? paragraphsB : chunks(after);
     let prefix = 0;
     while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
     let ae = a.length,

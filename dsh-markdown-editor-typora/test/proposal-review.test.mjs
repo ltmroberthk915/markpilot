@@ -320,3 +320,58 @@ test('cancellation before staging leaves neither a review record nor a buffer ed
   assert.equal(f.writes, 0);
   assert.deepEqual(await f.list(), []);
 });
+
+test('accepting a longer first paragraph and rejecting the next preserves the original separator and offset', async t => {
+  const original = '原文一。\n\n原文二。', proposed = '更新一。新增一句。\n\n更新二。';
+  const f = fixture(t, original);
+  const result = await f.stage('paragraph-review', 0, original.length, proposed);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.items.length, 2);
+  const [first, second] = result.value.items;
+  assert.equal((await f.decide(first.id, 'accept')).ok, true);
+  assert.equal(f.text, '更新一。新增一句。\n\n原文二。');
+  f.reopen();
+  const [remaining] = await f.list();
+  assert.equal(remaining.id, second.id);
+  assert.equal(remaining.conflict, false);
+  assert.equal(remaining.from, f.text.indexOf('原文二。'));
+  assert.equal((await f.decide(second.id, 'reject')).ok, true);
+  assert.equal(f.writes, 1);
+  assert.equal(f.text, '更新一。新增一句。\n\n原文二。');
+  assert.equal(f.disk(), original);
+  assert.deepEqual(await f.list(), []);
+});
+
+test('equal sentence totals cannot move a sentence between two independent paragraphs', async t => {
+  const original = '甲。乙。\n \t\n丙。', proposed = '新甲。\n \t\n新乙。新丙。';
+  const f = fixture(t, original);
+  const result = await f.stage('paragraph-pair', 0, original.length, proposed);
+  assert.equal(result.ok, true);
+  assert.equal(result.value.items.length, 2);
+  const [first, second] = result.value.items;
+  assert.equal((await f.decide(first.id, 'reject')).ok, true);
+  assert.equal(f.writes, 0);
+  assert.equal((await f.decide(second.id, 'accept')).ok, true);
+  assert.equal(f.text, '甲。乙。\n \t\n新乙。新丙。');
+  assert.deepEqual(await f.list(), []);
+});
+
+test('blank lines inside fenced code and display math stay in the same review unit', async t => {
+  const code = '```js\nlet x = 1;\n\nx++;\n```', math = '$$\nx = 1\n\ny = 2\n$$';
+  const nextCode = code.replace('x = 1', 'x = 4').replace('x++', 'x--');
+  const nextMath = math.replace('x = 1', 'x = 8').replace('y = 2', 'y = 9');
+  const original = [code, math].join('\n\n');
+  const f = fixture(t, original);
+  const result = await f.stage('protected-paragraphs', 0, original.length, [nextCode, nextMath].join('\n\n'));
+  assert.equal(result.ok, true);
+  assert.equal(result.value.items.length, 2);
+  const [block, equation] = result.value.items;
+  assert.equal(block.original.trimEnd(), code);
+  assert.equal(block.suggested.trimEnd(), nextCode);
+  assert.equal(equation.original, math);
+  assert.equal(equation.suggested, nextMath);
+  assert.equal((await f.decide(equation.id, 'accept')).ok, true);
+  assert.equal((await f.decide(block.id, 'reject')).ok, true);
+  assert.equal(f.text, [code, nextMath].join('\n\n'));
+  assert.equal(f.writes, 1);
+});
