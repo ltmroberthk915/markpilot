@@ -15,6 +15,33 @@ const MAX_PAYLOAD_CHARS = 192 * 1024;
 const EDIT_TIMEOUT_MS = 4 * 60 * 1000;
 const PROPOSAL_PROMPT = 'Return only valid JSON, without a code fence. Propose Markdown, do not call tools. Preserve TeX and meaning unless the user requests changes. For each selected range return its complete proposed replacement in order: {"replacements":["..."]}. For a request to append a translation, retain the original and add the translation after it. If a separate insertion destination is specified, return only the new material in {"append":"..."}.';
 
+// Decode only the expected leading JSON field for a read-only preview. A
+// split escape or surrogate waits for the next chunk. Never stage this text.
+function rewritePreview(raw, append) {
+  raw = raw.replace(/^\s*\x60{3}(?:json)?\s*/iu, '');
+  const head = (append ? /^\s*\{\s*"append"\s*:\s*/ : /^\s*\{\s*"replacements"\s*:\s*\[\s*/).exec(raw);
+  if (!head) return '';
+  let i = head[0].length;
+  const parts = [];
+  while (raw[i] === '"' && parts.length < 64) {
+    const start = i++;
+    while (i < raw.length && raw[i] !== '"') {
+      if (raw[i] !== '\\') { i++; continue; }
+      const width = raw[i + 1] === 'u' ? 6 : 2;
+      if (i + width > raw.length) break;
+      i += width;
+    }
+    try {
+      parts.push(JSON.parse(raw.slice(start,i) + '"').replace(/[\uD800-\uDBFF]$/, ''));
+    } catch { break; }
+    if (append || raw[i++] !== '"') break;
+    while (/\s/.test(raw[i] || '')) i++;
+    if (raw[i++] !== ',') break;
+    while (/\s/.test(raw[i] || '')) i++;
+  }
+  return parts.join('\n\n');
+}
+
 function nowMs(now) {
   return typeof now === 'function' ? now() : Date.now();
 }
@@ -187,6 +214,8 @@ export function createEditIsolation(options = {}) {
     if (!record || record.startedAt === null) return null;
     const display = record.liveReasoning?.finish() || record;
     return {sessionId:record.sessionId, requestId:record.nonce, turn:record.turn,
+      preview:record.status === 'running' && record.previewRaw ? rewritePreview(record.previewRaw, !!record.destination) : '',
+      previewClipped:!!record.previewClipped,
       status:record.status, reasoning:display.reasoning || '', truncated:!!display.reasoningTruncated};
   }
 
@@ -206,7 +235,7 @@ export function createEditIsolation(options = {}) {
     record.progressTimer = null;
     const progress = progressOf(record);
     if (!progress) return;
-    record.sentReasoning ||= !!progress.reasoning;
+    record.sentReasoning ||= !!progress.reasoning || !!progress.preview;
     for (const listener of listeners) listener(progress);
   }
 
@@ -224,6 +253,8 @@ export function createEditIsolation(options = {}) {
   function finish(record, status, value, error) {
     if (!record) return;
     record.status = status;
+    record.previewRaw = '';
+    record.previewClipped = false;
     if (value !== undefined) record.result = value;
     if (error !== undefined) record.error = error;
     record.endedAt = nowMs(now);
@@ -513,6 +544,11 @@ export function createEditIsolation(options = {}) {
         }
         if (chunk.type === 'text-delta') {
           deltaText += String(chunk.text || '');
+          if (!record.previewClipped && record.status === 'running') {
+            record.previewRaw = deltaText.slice(0, 16384);
+            record.previewClipped = deltaText.length > 16384;
+            publishProgress(record, true);
+          }
           continue;
         }
         if (chunk.type === 'tool-call-delta') {
@@ -691,7 +727,7 @@ export function createEditIsolation(options = {}) {
     if (outcome.ok === true) {
       await persistResult(record, agent, successText(outcome));
       finish(record, 'done', outcome.value, null);
-    } else if (outcome.cancelled === true) {
+    } else if (outcome.cancelled === true || outcome.error?.code === 'MP_EDIT_CANCELLED') {
       await persistResult(record, agent, cancelText());
       finish(record, 'cancelled', undefined, outcome.error || { code: 'MP_EDIT_CANCELLED', message: '已停止修改' });
     } else {
