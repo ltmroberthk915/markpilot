@@ -1,3 +1,9 @@
+# MarkPilot for DSH 2.2.1
+
+Keep the page and text colors together in full screen. When you return to the workspace, transparency resumes automatically if the document and host use compatible light or dark colors. Imported styles retain their own background.
+
+[DSH plugin and installation guide](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.2.1)
+
 # MarkPilot for DSH 2.1.26
 
 Open Markdown in DeepSeek Harness 0.4 to resume editing in the active workspace. Recent documents and drafts follow directory changes. Remote links open in the host's file viewer.

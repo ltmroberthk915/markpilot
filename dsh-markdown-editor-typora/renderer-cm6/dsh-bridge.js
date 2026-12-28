@@ -26,8 +26,7 @@
   window.__dshHost = true;
   window.__vscodeHost = false;
 
-  var THEME_DARK = { bg: '#2E3440', fg: '#C3C7CF' };   // engine TELARI.dark 的首帧兜底色
-  var THEME_LIGHT = { bg: '#FAF9F6', fg: '#31312F' };  // engine TELARI.light
+  var liveHostMode = null;
   var WATCHDOG_MS = 2000;
   var WATCHDOG_MAX_TICKS = 30;   // 60s 后停：宿主若始终不回 open，继续发只是噪音
 
@@ -52,26 +51,14 @@
   }
 
   function normalizeDark(content) {
-    if (typeof content === 'boolean') return content;
-    if (typeof content === 'string') return content !== 'light';
     if (content && typeof content === 'object') {
       if (typeof content.dark === 'boolean') return content.dark;
-      if (typeof content.theme === 'string') return content.theme !== 'light';
-      if (typeof content.mode === 'string') return content.mode !== 'light';
+      content = content.theme || content.mode;
     }
-    return true; // 缺省深色：与 engine 默认 telari-dark 一致
+    if (typeof content === 'boolean') return content;
+    return content === 'dark' ? true : content === 'light' ? false : null;
   }
 
-  /**
-   * 宿主主题 → 引擎主题。
-   * 实测约束（engine applyEditorTheme 的单一写者纪律）：--mp-* 归 engine 主题登记表
-   * window.mpTheme；本桥不直接写 palette 变量，只做三件事：
-   *   ① 写 localStorage 偏好（让下次启动的首帧与 boot 末次 applyEditorTheme 就用对配色）；
-   *   ② 若 window.mpEngine 已就绪，调用既有 setTheme()（登记表存在时它会写变量+持久化+dataset）；
-   *   ③ 给皮自己的按钮/提示挂 data-dsh-theme（CSS 作用域，不参与引擎调色板）。
-   * 注意 engine 在模块加载时已跑过一次 applyEditorTheme（boot 前）；因此偏好写入必须发生在
-   * boot 之前才叫"首帧正确"，boot 之后则靠 setTheme() 立即生效。两路都走，幂等。
-   */
   // Skin state follows the engine's actual mode, without writing its palette.
   var lastSkinDark = null;
   function syncSkinTheme() {
@@ -87,7 +74,7 @@
       lastSkinDark = dark;
       emitSkin('theme', { dark: dark });
     }
-    reassertTransparency();
+    syncSurface();
   }
   // 用户显式选择的编辑主题（engine 的 ce() 写入 editor-theme）；宿主主题切换只切同族明暗。
   var appearance = { transparent: true, known: false };
@@ -118,27 +105,43 @@
     } catch (error) { /* 主题未注册时忽略 */ }
     return false;
   }
-  // 主题切换可能改写背景；透明模式下把内联背景清掉，让 [data-mp-transparent="on"] 的 !important 生效。
-  function reassertTransparency() {
+  // 文章配方直接给正文着色。普通阅读则能在不改 data-mode 的情况下替换纸色和字色。
+  // 只读取引擎已写入的值，不在键入/换肤时扫描编辑器或强制计算布局。
+  function darkToken(value) {
+    var hex = String(value || '').trim();
+    if (!/^#(?:[a-f\d]{3}|[a-f\d]{6})$/i.test(hex)) return null;
+    if (hex.length === 4) hex = hex.replace(/[a-f\d]/gi, '$&$&');
+    var rgb = parseInt(hex.slice(1), 16);
+    return (rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114 < 128000;
+  }
+  function paperMode(root) {
+    var data = root.dataset;
+    if (!data || data.mpUserTheme === '1') return null;
+    if (data.mpArticleRecipe) return data.mpArticleVariant;
+    if (!root.style || !root.style.getPropertyValue) return null;
+    var bg = darkToken(root.style.getPropertyValue('--mp-bg'));
+    var fg = darkToken(root.style.getPropertyValue('--mp-fg'));
+    if (bg === null || fg === null || bg === fg) return null;
+    return bg ? 'dark' : 'light';
+  }
+
+  // data-mp-transparent 只记偏好，data-mp-surface 才决定本帧能否透出宿主。
+  // 宿主 iframe 是同源的。缺少父框、主题未确认、任一侧进入全屏时保留引擎纸面。
+  function canRevealHost(root) {
+    if (!appearance.transparent || !liveHostMode || document.fullscreenElement || window.parent === window) return false;
+    var frame = window.frameElement;
+    if (!frame || !frame.ownerDocument) return false;
+    var full = frame.ownerDocument.fullscreenElement;
+    if (full && (full === frame || full.contains(frame))) return false;
+    return paperMode(root) === liveHostMode;
+  }
+  function syncSurface() {
     var root = document.documentElement;
-    if (!root || !appearance.known) return;   // 父窗口还没下发 appearance：不动属性（保持 boot 前状态）
-    var on = appearance.transparent !== false;
-    var want = on ? 'on' : 'off';
-    if (root.getAttribute('data-mp-transparent') !== want) root.setAttribute('data-mp-transparent', want);
-    if (!on) return;
-    var nodes = [root, document.body];
-    try {
-      var list = document.querySelectorAll('.cm-editor, .cm-scroller, .cm-content, .cm-gutters, .mp-zoom-wrap');
-      for (var i = 0; i < list.length; i += 1) nodes.push(list[i]);
-    } catch (error) { /* 无 DOM */ }
-    for (var j = 0; j < nodes.length; j += 1) {
-      var el = nodes[j];
-      if (!el || !el.style) continue;
-      try {
-        if (el.style.background) el.style.background = '';
-        if (el.style.backgroundColor) el.style.backgroundColor = '';
-      } catch (error) { /* 忽略 */ }
-    }
+    if (!root || !appearance.known) return;
+    var pref = appearance.transparent ? 'on' : 'off';
+    var surface = canRevealHost(root) ? 'host' : 'paper';
+    if (root.getAttribute('data-mp-transparent') !== pref) root.setAttribute('data-mp-transparent', pref);
+    if (root.getAttribute('data-mp-surface') !== surface) root.setAttribute('data-mp-surface', surface);
   }
 
   function applyAppearance(content) {
@@ -147,7 +150,7 @@
     appearance.known = true;
     var root = document.documentElement;
     if (!root) return;
-    reassertTransparency();
+    syncSurface();
     if (typeof content.workbenchCollapsed === 'boolean') {
       var controls = content.workbenchCollapsed ? '1' : '0';
       if (root.getAttribute('data-mp-workbench-collapsed') !== controls) root.setAttribute('data-mp-workbench-collapsed', controls);
@@ -158,29 +161,29 @@
     if (skinThemeObserver || typeof MutationObserver !== 'function' || !document.documentElement) return;
     skinThemeObserver = new MutationObserver(syncSkinTheme);
     skinThemeObserver.observe(document.documentElement, {
-      attributes: true, attributeFilter: ['data-mode', 'data-editor-theme']
+      attributes: true, attributeFilter: ['data-mode', 'data-editor-theme', 'data-mp-article-recipe',
+        'data-mp-article-variant', 'data-mp-user-theme', 'data-mp-reading', 'style']
     });
+    var parentDoc = window.frameElement && window.frameElement.ownerDocument;
+    document.addEventListener('fullscreenchange', syncSurface);
+    if (parentDoc) parentDoc.addEventListener('fullscreenchange', syncSurface);
+    window.addEventListener('pageshow', syncSurface);
     window.addEventListener('pagehide', function (event) {
       if (event.persisted) return;
+      document.removeEventListener('fullscreenchange', syncSurface);
+      if (parentDoc) parentDoc.removeEventListener('fullscreenchange', syncSurface);
+      window.removeEventListener('pageshow', syncSurface);
       if (skinThemeObserver) skinThemeObserver.disconnect();
       skinThemeObserver = null;
     });
   }
   function applyHostTheme(dark) {
     themeDark = !!dark;
-    var root = document.documentElement;
-    try { root.dataset.dshTheme = dark ? 'dark' : 'light'; } catch (error) { /* 无 root */ }
-    try { root.style.colorScheme = dark ? 'dark' : 'light'; } catch (error) { /* 忽略 */ }
-    var palette = dark ? THEME_DARK : THEME_LIGHT;
-    try {
-      root.style.setProperty('--mp-bg', palette.bg);
-      root.style.setProperty('--mp-fg', palette.fg);
-    } catch (error) { /* 忽略 */ }
+    // 主题登记表是 --mp-bg / --mp-fg 的唯一写者，保持阅读与自选主题的原色。
     try { localStorage.setItem('dshmd-theme', dark ? 'dark' : 'light'); } catch (error) { /* 无存储 */ }
     // 只切用户主题的同族明暗；不再用 telari 默认覆盖用户选择。
     if (applyEngineTheme(dark)) pendingThemeApply = false;
     else pendingThemeApply = true;   // 引擎 boot 之后补一次
-    reassertTransparency();
     syncSkinTheme();
   }
 
@@ -201,7 +204,7 @@
     if (!pendingThemeApply || themeDark === null) return;
     if (!applyEngineTheme(themeDark)) return;
     pendingThemeApply = false;
-    reassertTransparency();
+    syncSurface();
   }
 
   function showToast(content) {
@@ -690,7 +693,13 @@
       return;
     }
     if (type === 'appearance') { applyAppearance(content); return; }
-    if (type === 'theme') { applyHostTheme(normalizeDark(content)); return; }
+    if (type === 'theme') {
+      var dark = normalizeDark(content);
+      liveHostMode = dark === null ? null : dark ? 'dark' : 'light';
+      if (dark === null) syncSurface();
+      else applyHostTheme(dark);
+      return;
+    }
     if (type === 'toast') { showToast(content); emitSkin('toast', { text: typeof content === 'string' ? content : '' }); return; }
 
     // 【顺序纪律】open 期间先摆好文档目录基准，再把文档交给引擎：

@@ -59,6 +59,10 @@ function bridgeFixture(initial = []) {
     console: { error() {}, warn() {} }, queueMicrotask,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
   };
+  for (const [prefix, doc] of [['doc:', win.document], ['parent:', (win.frameElement = { ownerDocument: {} }).ownerDocument]]) {
+    doc.addEventListener = (name, fn) => win.addEventListener(prefix + name, fn);
+    doc.removeEventListener = (name, fn) => win.removeEventListener(prefix + name, fn);
+  }
   win.window = win;
   vm.runInNewContext(bridgeSource, win, { filename: 'dsh-bridge.js' });
   const send = (type, content, source = win.parent) => win.dispatchEvent({ type: 'message', source,
@@ -126,11 +130,117 @@ test('appearance is authenticated, strictly typed, idempotent, and preserves the
   assert.equal(f.themeCalls.length, calls);
 });
 
+test('only a live host and a known compatible palette can expose the document', async () => {
+  const f = bridgeFixture([['dshmd-theme', 'dark']]); await f.boot();
+  const surface = () => f.root.dataset.mpSurface;
+  f.send('appearance', { transparent: true });
+  assert.equal(surface(), 'paper', 'cached theme is not a live host');
+  f.send('theme', { dark: true }, {});
+  f.send('theme', { mode: 'auto' });
+  assert.equal(surface(), 'paper');
+  f.send('theme', { dark: true });
+  assert.equal(surface(), 'host');
+  f.pickTheme('light');
+  assert.equal(surface(), 'paper');
+  assert.equal(f.root.dataset.mpTransparent, 'on');
+  f.pickTheme('dark');
+  assert.equal(surface(), 'host');
+  f.send('theme', { dark: 'false' });
+  assert.equal(surface(), 'paper');
+  f.send('theme', 'dark');
+  assert.equal(surface(), 'host');
+  f.win.frameElement = null;
+  f.win.dispatchEvent({ type: 'pageshow' });
+  assert.equal(surface(), 'paper');
+  f.win.parent = f.win;
+  f.send('theme', true);
+  assert.equal(surface(), 'paper');
+});
+
+test('fullscreen changes on either side of the frame preserve the preference and engine backgrounds', async () => {
+  const f = bridgeFixture(); await f.boot();
+  const { root, win } = f, parentDoc = win.frameElement.ownerDocument;
+  root.style.background = '#fafafa';
+  win.document.body = { style: { backgroundColor: '#fff' } };
+  f.send('theme', { dark: false });
+  f.send('appearance', { transparent: true });
+  assert.equal(root.dataset.mpSurface, 'host');
+  assert.equal(root.style.background, '#fafafa');
+  assert.equal(win.document.body.style.backgroundColor, '#fff');
+  const writes = f.attrWrites.length;
+  f.changed('style'); f.send('appearance', { transparent: true });
+  assert.equal(f.attrWrites.length, writes);
+  win.document.fullscreenElement = root;
+  win.dispatchEvent({ type: 'doc:fullscreenchange' });
+  assert.equal(root.dataset.mpSurface, 'paper');
+  f.send('theme', { dark: true });
+  assert.equal(root.dataset.mpSurface, 'paper');
+  assert.equal(root.dataset.mpTransparent, 'on');
+  win.document.fullscreenElement = null;
+  win.dispatchEvent({ type: 'doc:fullscreenchange' });
+  assert.equal(root.dataset.mpSurface, 'host');
+  for (const el of [win.frameElement, { contains: frame => frame === win.frameElement }]) {
+    parentDoc.fullscreenElement = el;
+    win.dispatchEvent({ type: 'parent:fullscreenchange' });
+    assert.equal(root.dataset.mpSurface, 'paper');
+    parentDoc.fullscreenElement = null;
+    win.dispatchEvent({ type: 'parent:fullscreenchange' });
+    assert.equal(root.dataset.mpSurface, 'host');
+  }
+  win.document.fullscreenElement = root;
+  f.send('appearance', { transparent: false });
+  win.document.fullscreenElement = null;
+  win.dispatchEvent({ type: 'doc:fullscreenchange' });
+  assert.equal(root.dataset.mpSurface, 'paper');
+  assert.equal(root.dataset.mpTransparent, 'off');
+  f.send('appearance', { transparent: true });
+  win.dispatchEvent({ type: 'pagehide', persisted: false });
+  parentDoc.fullscreenElement = win.frameElement;
+  win.dispatchEvent({ type: 'parent:fullscreenchange' });
+  assert.equal(root.dataset.mpSurface, 'host', 'parent listener was removed');
+});
+
+test('edition variants, reading palettes and custom styles take precedence over the toolbar mode', async () => {
+  const f = bridgeFixture(); await f.boot();
+  f.send('theme', { mode: 'dark' }); f.send('appearance', { transparent: true });
+  const d = f.root.dataset;
+  for (const kind of ['book', 'report']) {
+    d.mpArticleRecipe = kind; d.mpArticleVariant = 'light'; f.changed('data-mp-article-recipe');
+    assert.equal(d.mpSurface, 'paper');
+    d.mpArticleVariant = 'dark'; f.changed('data-mp-article-variant');
+    assert.equal(d.mpSurface, 'host');
+  }
+  delete d.mpArticleRecipe; delete d.mpArticleVariant;
+  d.mpReading = '1';
+  f.styles.set('--mp-bg', '#f4efdf'); f.styles.set('--mp-fg', '#3e392f');
+  f.changed('style');
+  assert.equal(d.mode, 'dark');
+  assert.equal(d.mpSurface, 'paper');
+  f.styles.set('--mp-bg', 'transparent'); f.changed('style');
+  assert.equal(d.mpSurface, 'paper');
+  f.styles.set('--mp-bg', '#123'); f.styles.set('--mp-fg', '#eee'); f.changed('style');
+  assert.equal(d.mpSurface, 'host');
+  d.mpUserTheme = '1'; f.changed('data-mp-user-theme');
+  assert.equal(d.mpSurface, 'paper');
+  delete d.mpUserTheme; f.changed('data-mp-user-theme');
+  assert.equal(d.mpSurface, 'host');
+});
+
+test('host handshake never writes theme tokens before the engine owns its palette', () => {
+  const f = bridgeFixture();
+  f.send('theme', { dark: false }); f.send('appearance', { transparent: true });
+  assert.equal(f.root.dataset.mpSurface, 'paper');
+  assert.equal(f.styles.size, 0);
+  f.pickTheme('light');
+  assert.equal(f.root.dataset.mpSurface, 'host');
+});
+
 test('skin follows native theme mode with one root-only observer and disposes on real page exit', () => {
   const f = bridgeFixture();
   assert.equal(f.observers.length, 1);
   const observer = f.observers[0];
-  assert.deepEqual(Array.from(observer.options.attributeFilter), ['data-mode', 'data-editor-theme']);
+  assert.deepEqual(Array.from(observer.options.attributeFilter), ['data-mode', 'data-editor-theme', 'data-mp-article-recipe',
+    'data-mp-article-variant', 'data-mp-user-theme', 'data-mp-reading', 'style']);
   assert.equal(observer.options.subtree, undefined);
   f.pickTheme('light'); assert.equal(f.root.dataset.dshTheme, 'light'); assert.equal(f.root.style.colorScheme, 'light');
   f.pickTheme('dark'); assert.equal(f.root.dataset.dshTheme, 'dark'); assert.equal(f.root.style.colorScheme, 'dark');
@@ -167,12 +277,12 @@ test('unavailable preference storage leaves the engine preference alone', async 
   assert.equal(f.messages.find(m => m.type === 'apply-result')?.content.applied, true);
 });
 
-/* ── 纸面契约：嵌入时透明开＝编辑面完全透明；原生全屏＝保留主题/配方底色；
+/* ── 纸面契约：宿主可用、配色匹配且透明开＝编辑面完全透明；原生全屏＝保留主题/配方底色；
  *    透明关＝配方原纸色（静态 CSS 契约）──
  * 背景：配方 paper 由 articleEditorCss（article-recipes.js）唯一提供，它把纸色写在
  * html / html body / .cm-editor / .cm-scroller / .cm-gutters / .cm-content 六处，
  * 且**不带 !important**。产品语义按运行形态分三种：
- *   · 透明开（book / report / plain，明暗两档，阅读/编辑）在宿主 iframe 中 ⇒ 编辑整面
+ *   · 透明开（book / report / plain，明暗两档，阅读/编辑）在可透出的宿主 iframe 中 ⇒ 编辑整面
  *     必须**完全**透出宿主背景，不允许任何纸色、底纹或半透明混合层；
  *   · 原生全屏（requestFullscreen）⇒ iframe 的 <html> 进入独立顶层，背后没有宿主背景。
  *     透明开也必须放行引擎按明暗主题/书页配方画好的不透明底色，否则浅色主题的深色字
@@ -223,9 +333,9 @@ test('transparency clears every paper layer while embedded, yields to paper in f
   /* ── 判据 2（覆盖全部纸层）：配方写纸色的每一层都必须被清到，且**不分** recipe 状态 ──
    * 书页/研报/plain 都要透明，所以这里不允许出现 :not([data-mp-article-recipe]) 之类的
    * 排除式——那正是"有配方就不透"的老毛病。 */
-  const mustClear = ['html', 'body', '.cm-editor', '.cm-scroller', '.cm-content', '.cm-gutters'];
+  const mustClear = ['html', 'body', '.cm-editor', '.cm-scroller', '.cm-content', '.cm-gutters', '.mp-zoom-wrap', '#editor'];
   const onSelectors = onRules.flatMap((r) => r.selectors);
-  const embedded = '[data-mp-transparent="on"]:not(:fullscreen)';
+  const embedded = '[data-mp-transparent="on"]:not(:fullscreen)[data-mp-surface="host"]';
   for (const selector of onSelectors) {
     assert.ok(selector.startsWith('html' + embedded),
       'the clearing rules must yield to the opaque theme/recipe paper in native fullscreen: ' + selector);
