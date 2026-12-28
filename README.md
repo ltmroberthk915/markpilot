@@ -1,3 +1,9 @@
+# MarkPilot for DSH 2.2.1
+
+全屏写作时，文字和纸面一起切换。浅色书页保留暖白纸色，深色研报保留深底浅字。退出全屏后，如果文档与宿主明暗一致，编辑器自动恢复你选过的透明效果。
+
+[DSH 插件与安装说明](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.2.1)
+
 # MarkPilot for DSH 2.1.26
 
 在 DeepSeek Harness 0.4 中点击「Markdown」，即可继续编辑当前工作区的文档。工作目录变更后，最近文档和草稿随之切换。远程文件链接交给宿主打开。

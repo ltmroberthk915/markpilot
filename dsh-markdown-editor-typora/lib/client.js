@@ -9170,7 +9170,7 @@ const __test = {
 
         h(SettingsField, {
           label: "编辑区透明",
-          hint: "让应用背景透过编辑区，保持界面统一。",
+          hint: "与宿主明暗一致时透出应用背景。全屏、配色不匹配或使用自定义样式时保留纸色。",
         }, h("label", { style: { display: "flex", alignItems: "center", gap: 8, cursor: "pointer" } },
           h("input", {
             type: "checkbox", checked: settings.transparent !== false,
