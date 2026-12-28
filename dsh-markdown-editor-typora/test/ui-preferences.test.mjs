@@ -167,15 +167,19 @@ test('unavailable preference storage leaves the engine preference alone', async 
   assert.equal(f.messages.find(m => m.type === 'apply-result')?.content.applied, true);
 });
 
-/* ── 纸面双态契约：透明开＝编辑面完全透明；透明关＝配方原纸色（静态 CSS 契约）──
+/* ── 纸面契约：嵌入时透明开＝编辑面完全透明；原生全屏＝保留主题/配方底色；
+ *    透明关＝配方原纸色（静态 CSS 契约）──
  * 背景：配方 paper 由 articleEditorCss（article-recipes.js）唯一提供，它把纸色写在
  * html / html body / .cm-editor / .cm-scroller / .cm-gutters / .cm-content 六处，
- * 且**不带 !important**。产品语义是二选一：
- *   · 透明开（book / report / plain，明暗两档，阅读/编辑）⇒ 编辑整面必须**完全**透出
- *     宿主背景，不允许任何纸色、底纹或半透明混合层；
+ * 且**不带 !important**。产品语义按运行形态分三种：
+ *   · 透明开（book / report / plain，明暗两档，阅读/编辑）在宿主 iframe 中 ⇒ 编辑整面
+ *     必须**完全**透出宿主背景，不允许任何纸色、底纹或半透明混合层；
+ *   · 原生全屏（requestFullscreen）⇒ iframe 的 <html> 进入独立顶层，背后没有宿主背景。
+ *     透明开也必须放行引擎按明暗主题/书页配方画好的不透明底色，否则浅色主题的深色字
+ *     会落在 Chromium 的黑色全屏底上；
  *   · 透明关 ⇒ 配方原纸色逐位保留（#FBF6EC / #FFFFFF / #171411 / #10151B）。
  * 因此本条既禁止"配方被永久遮住"（旧断言的问题），也禁止"任何形式的着色层"（veil 的问题）。 */
-test('transparency makes every paper layer fully clear, and "off" keeps the recipe paper', () => {
+test('transparency clears every paper layer while embedded, yields to paper in fullscreen, and "off" keeps the recipe paper', () => {
   /* 仓库布局：壳页固定为 ROOT/renderer-cm6/index.html（ROOT 是插件包根）。
    * 本测试只读这一个文件，不依赖 lib/ 与 dsh-bridge.js。 */
   const html = readFileSync(resolve(ROOT, 'renderer-cm6/index.html'), 'utf8');
@@ -221,13 +225,14 @@ test('transparency makes every paper layer fully clear, and "off" keeps the reci
    * 排除式——那正是"有配方就不透"的老毛病。 */
   const mustClear = ['html', 'body', '.cm-editor', '.cm-scroller', '.cm-content', '.cm-gutters'];
   const onSelectors = onRules.flatMap((r) => r.selectors);
+  const embedded = '[data-mp-transparent="on"]:not(:fullscreen)';
+  for (const selector of onSelectors) {
+    assert.ok(selector.startsWith('html' + embedded),
+      'the clearing rules must yield to the opaque theme/recipe paper in native fullscreen: ' + selector);
+  }
   for (const layer of mustClear) {
-    const hit = onSelectors.some((s) => {
-      if (!s.includes('[data-mp-transparent="on"]')) return false;
-      if (layer === 'html') return /^html\[data-mp-transparent="on"\]$/.test(s);
-      if (layer === 'body') return new RegExp('\\[data-mp-transparent="on"\\]\\s+body$').test(s);
-      return new RegExp('\\[data-mp-transparent="on"\\]\\s+\\' + layer + '$').test(s);
-    });
+    const expected = 'html' + embedded + (layer === 'html' ? '' : ' ' + layer);
+    const hit = onSelectors.some((s) => s === expected);
     assert.ok(hit, 'every recipe paper layer must be cleared while transparency is on: ' + layer);
   }
   for (const selector of onSelectors) {
