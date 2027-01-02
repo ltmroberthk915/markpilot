@@ -217,7 +217,8 @@ function dbg(...parts) {
 
 /** Application preferences are shared; each window owns its document session. */
 const state = { ...createSession(), unresponsiveAt: 0, unresponsiveCount: 0, unresponsiveTotalMs: 0,
-  settings: { theme: 'system', recent: [], recentFiles: [], winBounds: null, restoreLast: true, autosaveEnabled: false, autosaveIntervalMs: 30000 } };
+  settings: { theme: 'system', recent: [], recentFiles: [], winBounds: null, restoreLast: true, autoUpdate: true, autosaveEnabled: false, autosaveIntervalMs: 30000 } };
+let updater, restartForUpdate = false;
 const sessions = new Map();
 function registerSession(wc, session) { sessions.set(wc.id, session); }
 function unregisterSession(wc) { if (wc) sessions.delete(wc.id); }
@@ -1096,12 +1097,32 @@ try {
     // leave a usable blank window and never consume another window's buffer.
     let initialError = null;
     if (initialFile) try { await readDoc(initialFile, state); } catch (error) { initialError = error; dbg('initial-open:error', error.message); }
+    const { createUpdater, launchInstall, fetchRelease } = require('./shell/desktop-update');
+    const current = app.getVersion(), target = path.dirname(process.execPath);
+    const packaged = app.isPackaged && process.platform === 'win32' && process.arch === 'x64' && !MP_TEST_HOOKS;
+    const wrapper = process.env.PORTABLE_EXECUTABLE_FILE;
+    const portable = packaged && wrapper && path.isAbsolute(wrapper) && /\.exe$/i.test(wrapper) &&
+      path.dirname(wrapper) === process.env.PORTABLE_EXECUTABLE_DIR &&
+      path.basename(target).toLowerCase() === 'markpilotportable' ? wrapper : null;
+    const installed = packaged && !wrapper && !process.env.PORTABLE_EXECUTABLE_DIR &&
+      fs.existsSync(path.join(target, 'Uninstall MarkPilot.exe'));
+    updater = createUpdater({
+      current, automatic: state.settings.autoUpdate !== false, portable: !!portable,
+      dir: path.join(app.getPath('userData'), 'desktop-updates'),
+      fetch: (url, options) => fetchRelease(net, url, options),
+      notify: status => sendAll('update:status', status),
+      install: installed || portable ? (asset, restart) => launchInstall(asset, target, current, portable, restart) : null
+    });
     createWindow(); buildMenu();
+    if (packaged) updater.start();
     if (initialError && process.env.MP_TEST_NO_DIALOG !== '1') void dialog.showMessageBox(win, { type: 'error', message: '打开失败', detail: initialError.message });
   });
   app.on('window-all-closed', () => app.quit());
   // will-quit follows dirty-document confirmation; cancelling a close keeps saving available.
   let workerQuitReady = false, workerQuitPromise = null;
+  app.once('quit', (_event, code) => {
+    if (workerQuitReady && code === 0) updater?.quit(restartForUpdate);
+  });
   app.on('will-quit', event => {
     if (workerQuitReady) return;
     event.preventDefault();
@@ -2383,7 +2404,23 @@ handle('edit:selectAll', e => {
 /* 【通用设置通道·2026-10-10】渲染侧只允许改这几个键（白名单）：
    设置面板要加的开关会越来越多，但**不能**给渲染侧一个万能写入口 —— 
    state.settings 里有 recentFiles/winBounds 这类壳层自己维护的字段，被渲染侧覆盖会丢数据。 */
-const SETTING_WRITABLE = new Set(['restoreLast', 'theme', 'autosaveEnabled', 'autosaveIntervalMs']);
+const SETTING_WRITABLE = new Set(['restoreLast', 'theme', 'autosaveEnabled', 'autosaveIntervalMs', 'autoUpdate']);
+handle('update:status', e => { windowOf(e); return updater.status(); });
+handle('update:check', e => { windowOf(e); return updater.check(); });
+handle('update:install', e => { windowOf(e); return updater.update(); });
+handle('update:restart', async e => {
+  windowOf(e);
+  if (!updater.status().scheduled || restartForUpdate) return false;
+  const windows = BrowserWindow.getAllWindows().filter(w => sessions.has(w.webContents.id));
+  const docs = await Promise.all(windows.map(w => rendererState(w, 'mpCloseState')));
+  if (docs.some(doc => !doc?.ok || doc.dirty) ||
+      [...sessions.values()].some(s => s.dirty || s.pendingSaves.size) || !updater.status().scheduled) return false;
+  restartForUpdate = true;
+  // Use each window's normal closing handshake. A veto cancels the restart.
+  setImmediate(() => { for (const w of windows) if (!w.isDestroyed()) w.close(); });
+  setTimeout(() => { if (sessions.size) restartForUpdate = false; }, 5000).unref();
+  return true;
+});
 /* 【文件多开·第 1 步】会话读数（只读）：给探针与后续步骤当验收口。 */
 /* 【只读调试口·S4①·2026-10-10（settings-truth 族）】原生主题的**真源读数**（主进程侧）。
    复核"启动时 theme 是否落到 nativeTheme"必须读这里 —— 渲染侧的 `matchMedia('(prefers-color-scheme: dark)')`
@@ -2413,7 +2450,7 @@ handle('setting:set', (_e, payload = {}) => {
   const k = String(payload.key || '');
   if (!SETTING_WRITABLE.has(k)) return { ok: false, error: 'readonly-key', key: k };
   const existed = Object.hasOwn(state.settings, k), previous = state.settings[k];
-  if (k === 'autosaveEnabled' && typeof payload.value !== 'boolean') return { ok: false, error: 'invalid-value', key: k };
+  if ((k === 'autosaveEnabled' || k === 'autoUpdate') && typeof payload.value !== 'boolean') return { ok: false, error: 'invalid-value', key: k };
   if (k === 'autosaveIntervalMs' && (!Number.isFinite(payload.value) || payload.value < 1000 || payload.value > 3600000)) return { ok: false, error: 'invalid-value', key: k };
   state.settings[k] = payload.value;
   /* 【数据丢失修复·2026-10-10（corrupt-config A7）】原来无条件 `return { ok: true }` ⇒
@@ -2429,6 +2466,7 @@ handle('setting:set', (_e, payload = {}) => {
      的面板/正文立即跟上 ✓（原来只有发起操作的那个窗口重算 ✗）。**`zoom` 明确排除** ✗ —— 视图类保持
      各窗口独立 ✓（折中的关键：缩放/滚动不互相干扰 ✓）。渲染侧收到后用**既有 applier** 应用 ✓
      （引擎的 `window.mpEngine.applyPrefs()` 与主题的 `themeGet/applyTheme` ✓，不新写第二份 ✗）。 */
+  if (k === 'autoUpdate') updater.mode(payload.value);
   const GLOBAL_LOOK = new Set(['theme', 'fontFamily', 'fontSize', 'lineHeight', 'mathScale', 'autosaveEnabled', 'autosaveIntervalMs']);
   if (GLOBAL_LOOK.has(k)) { try { sendAll('setting', { key: k, value: state.settings[k], savePolicy: require('./shell/save-policy').normalize(state.settings.autosaveEnabled, state.settings.autosaveIntervalMs) }); } catch { /* 忽略 */ } }
   return { ok: true, key: k, value: payload.value };

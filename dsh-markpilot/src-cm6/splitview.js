@@ -426,7 +426,7 @@ export function installSplit(deps) {
 
   /* ── 点击主视图（渲染侧）→ 从视图对齐同一 pos；v2.3.3 缺的"对侧当前块高亮"在这里补 ── */
   function onMasterClick(e) {
-    if (!slave) return;
+    if (!slave || deps.mathControlHit?.(e)) return;
     const a = getView(); if (!a) return;
     let pos = null;
     try { pos = a.posAtCoords({ x: e.clientX, y: e.clientY }); } catch { pos = null; }

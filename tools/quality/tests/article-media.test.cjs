@@ -206,7 +206,7 @@ test('TeX source comes from the raw math token, never reverse-engineered from Ka
   /* 实测反例：知乎输出 `<span class="ztext-math" data-tex="">`、内层 img.alt 为空。
      真源在 extras.js 的 mathInlineHtml/mathBlockHtml —— 那是内核刚解析出原始表达式的唯一位置。 */
   const inline = /function mathInlineHtml\(tex\) \{[\s\S]*?\n  \}/.exec(extrasSource);
-  const block = /function mathBlockHtml\(tex, attrs = ''\) \{[\s\S]*?\n  \}/.exec(extrasSource);
+  const block = /function mathBlockHtml\(tex, attrs = '', measureMath\) \{[\s\S]*?\n  \}/.exec(extrasSource);
   assert.ok(inline && block, '两个公式 HTML 构造器必须存在');
   assert.ok(/texAttr\(tex\)/.test(inline[0]), '行内公式必须写入 data-mp-tex');
   assert.ok(/texAttr\(t\)/.test(block[0]), '块公式必须写入 data-mp-tex');

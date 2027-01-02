@@ -150,6 +150,15 @@ contextBridge.exposeInMainWorld('mpHost', {
   openDocument: (filePath) => ipcRenderer.invoke('file:openDocument', filePath),
   settingGet: (key) => ipcRenderer.invoke('setting:get', key),
   settingSet: (key, value) => ipcRenderer.invoke('setting:set', { key, value }),
+  updateStatus: () => ipcRenderer.invoke('update:status'),
+  updateCheck: () => ipcRenderer.invoke('update:check'),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  updateRestart: () => ipcRenderer.invoke('update:restart'),
+  onUpdate: cb => {
+    const listener = (_e, status) => cb(status);
+    ipcRenderer.on('update:status', listener);
+    return () => ipcRenderer.removeListener('update:status', listener);
+  },
   /* 图片右键：图片进剪贴板 / 另存为（都在主进程做，渲染侧不碰文件系统）。 */
   writeImage: (src, token) => ipcRenderer.invoke('clipboard:writeImage', { src }, clipboardToken(token)),
   /* 系统剪贴板里有没有位图：验收判定「复制图片」是否真的生效（渲染侧读不到位图口味）。 */

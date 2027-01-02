@@ -1,0 +1,10 @@
+{
+  "file": "shell\\native\\desktop-update.exe",
+  "bytes": 7680,
+  "sha256": "de4e0d0c2a6a291d94983c06ba98f7b81cf763163aa2e382333fcaee654d0cb1",
+  "inputs": {
+    "source": "29916e8d3d524f45032520ddd278996cd8c5feed5fc3fa12bcbcaca7f95d6b1a",
+    "compiler": "eca02e6b15cde93009a59a3d129d5a77fb5008f2e1cf62cf573b6737c747ecc3",
+    "script": "4f10c48837f44be64d0d73b54ea065fa2d4e409c1212adaa60e2cbf6e97117c0"
+  }
+}

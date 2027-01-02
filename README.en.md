@@ -1,3 +1,11 @@
+# MarkPilot 3.8.13 · MarkPilot for DSH 2.2.3
+
+Long equations adapt to the page width as you zoom. For very wide equations, hold Shift and scroll, or click the ellipsis to see everything at once. Click elsewhere to restore your previous position. Print, PDF and HTML output always fit the full equation.
+
+Both Windows editions check for updates and download them at startup. Restart to update immediately or let MarkPilot upgrade in place when you close all windows. In manual mode, check for a new version and click Update to let the app handle the rest.
+
+[Windows desktop](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.13) · [DSH plugin](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.2.3)
+
 # MarkPilot for DSH 2.2.1
 
 Keep the page and text colors together in full screen. When you return to the workspace, transparency resumes automatically if the document and host use compatible light or dark colors. Imported styles retain their own background.

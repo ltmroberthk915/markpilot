@@ -16,6 +16,7 @@
  */
 
 import { getArticleRecipe, articleDocumentCss } from './article-recipes.js';
+import { blockMathOutputCss } from './block-math-output.js';
 import { normalizeEdition, exportEditionCss, EDITION_PAPERS } from './article-edition.js';
 import {
   wechatArticleHtml, zhihuArticleHtml, articleDocument, articleSummary,
@@ -109,7 +110,7 @@ export function buildArticleOutput(options = {}) {
   const zhihu = zhihuArticleHtml(html, { styles, rootStyle, palette });
   const links = planExternalLinks(html, { dedupe });
   const documentCss = active
-    ? articleDocumentCss(recipe) + '\n' + exportEditionCss(edition.kind, edition.variant === 'follow' ? null : tone)
+    ? articleDocumentCss(recipe) + '\n' + exportEditionCss(edition.kind, edition.variant === 'follow' ? null : tone) + blockMathOutputCss
     : '';
   const documentHtml = active
     ? articleDocument({
