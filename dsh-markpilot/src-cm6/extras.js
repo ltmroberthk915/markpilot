@@ -10,6 +10,7 @@
    三处（渲染层 scanTables / 源码键位 tableBlockOf / 本模块的行列命令与复制）不同源，
    就会出现"渲染成表了、命令说不在表内"。 */
 import { tableLead, withTableLead, isFenceAt, isSeparatorBody, tableSpanOf } from "./tables.js";
+import { blockMathOutputCss, createOutputMeasure } from './block-math-output.js';
 import { codeBlockAt, quoteLead, scanFenceLines, codeBody, inFrontMatter, listMarkerOf } from './markdown-context.js';
 import { pastedMermaidBlock } from './markdown-fence.js';
 import { EditorSelection } from '@codemirror/state';
@@ -1028,6 +1029,7 @@ export function installExtras(deps) {
   const exportCssText = () => exportTypoCss() + '\n' + (fontsLocked() ? '' : fontPreferenceCss(fontPreferences, true)) + '\n'
     + '.mp-math-block{margin:14px 0;text-align:center;overflow-x:auto;overflow-y:hidden}\n'
     + '.mp-math-block .katex-display{margin:0}\n'
+    + blockMathOutputCss
     + '.mp-mermaid{text-align:center;margin:1em 0;break-inside:avoid}.mp-mermaid>svg{max-width:100%;height:auto;vertical-align:middle}\n'
     + '@media print{.mp-mermaid>svg{max-height:250mm}.mp-mermaid>svg[data-mp-theme="dark"]{background:#1c1e23;print-color-adjust:exact}}\n'
     + '.mp-math{white-space:nowrap}\n'
@@ -1155,10 +1157,11 @@ export function installExtras(deps) {
     const html = mathApi ? mathApi(String(tex), false) : null;
     return html == null ? `<code>${esc(String(tex))}</code>` : `<span class="mp-math"${texAttr(tex)}>${stripSrcMap(html)}</span>`;
   }
-  function mathBlockHtml(tex, attrs = '') {
+  function mathBlockHtml(tex, attrs = '', measureMath) {
     const t = String(tex == null ? "" : tex);
     if (!t.trim()) return `<div class="mp-math-block"${attrs}></div>`;
     const html = mathApi ? mathApi(t, true) : null;
+    if (html && measureMath) attrs += measureMath(html);
     return html == null ? `<pre class="mp-math"${attrs}>${esc(t)}</pre>` : `<div class="mp-math-block"${attrs}${texAttr(t)}>${stripSrcMap(html)}</div>`;
   }
   /* ── 导出页的 KaTeX 样式与字体（离线可排版）──────────────────────────────
@@ -1396,7 +1399,7 @@ export function installExtras(deps) {
       return { block, end };
     };
     const blockHtml = (tex, line = -1) => math
-      ? mathBlockHtml(tex, line >= 0 ? lineAttr(line) : '')
+      ? mathBlockHtml(tex, line >= 0 ? lineAttr(line) : '', opts.measureMath)
       : `<pre class="mp-math"${line >= 0 ? lineAttr(line) : ''}>${esc(tex)}</pre>`;
     const isMathClose = s => /^\s*\$\$\s*$/.test(s);
     const cellsOf = line => line.slice(tableLead(line).off).trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(c => c.trim());
@@ -1717,7 +1720,8 @@ export function installExtras(deps) {
     try {
     const msMathCss = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
     const head = htmlHead(title, mathCss);
-    function* chunks() { yield head; yield* mdBodyChunks(pub, { publicized: true, math: true, footnotes: true, headingNumbers: exportHeadingNumbers(), srcMap: images.map, mermaidSvgs: mermaidStat?.svgs }); yield htmlTail(); }
+    const measureMath = await createOutputMeasure(pub);
+    function* chunks() { yield head; yield* mdBodyChunks(pub, { publicized: true, math: true, measureMath, footnotes: true, headingNumbers: exportHeadingNumbers(), srcMap: images.map, mermaidSvgs: mermaidStat?.svgs }); yield htmlTail(); }
     const msBuild = ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - t0;
     if (dir) {                                   // ① 桌面版：写到用户选的位置
       const beg = await window.mpHost.exportBeginHtml({ dir, name: safeFileName(title) });
@@ -1830,7 +1834,7 @@ export function installExtras(deps) {
     const title = mdTitle(pub);
     let head = htmlHead(title, mathCss);
     head = head.replace('</head>', `<style>${cssRawText(PLUGIN_PRINT_CSS)}</style>\n</head>`);
-    const body = mdToHtml(pub, { publicized: true, math: true, footnotes: true, headingNumbers: exportHeadingNumbers(), srcMap: images.map, mermaidSvgs: mermaidStat?.svgs });
+    const body = mdToHtml(pub, { publicized: true, math: true, measureMath: await createOutputMeasure(pub), footnotes: true, headingNumbers: exportHeadingNumbers(), srcMap: images.map, mermaidSvgs: mermaidStat?.svgs });
     const hint = forPdf ? '' : '<div class="mp-print-hint">正在打开系统打印对话框。若没有弹出，请按 Ctrl+P'
       + '（或浏览器菜单 → 打印），目标选择“另存为 PDF”。</div>\n';
     return { html: head + hint + body + htmlTail(), title, mermaidStat, forPdf, images: images.summary };
@@ -2125,7 +2129,7 @@ export function installExtras(deps) {
         if (!r?.ok) throw new Error(r?.error || '写入失败');
       };
       await append(htmlHead(title, mathCss));
-      for (const chunk of mdBodyChunks(pub, { publicized: true, srcMap, math: true, footnotes: true, headingNumbers: exportHeadingNumbers(), mermaidSvgs: mermaidStat?.svgs })) { await append(chunk); chunks++; }
+      for (const chunk of mdBodyChunks(pub, { publicized: true, srcMap, math: true, measureMath: await createOutputMeasure(pub), footnotes: true, headingNumbers: exportHeadingNumbers(), mermaidSvgs: mermaidStat?.svgs })) { await append(chunk); chunks++; }
       await append(htmlTail());
       const fin = await host.exportFinishHtml({ id: beg.id });
       if (!fin || !fin.ok) throw new Error((fin && fin.error) || '写入失败');
@@ -2182,7 +2186,7 @@ export function installExtras(deps) {
     try { if (window.mpMermaid?.prerender) mermaidStat = await window.mpMermaid.prerender(pub); } catch { /* 图表失败保留源码块 */ }
     let html;
     try {
-      html = mdToHtml(pub, { publicized: true, math: true, footnotes: true, headingNumbers: exportHeadingNumbers(), srcMap: images.map, mermaidSvgs: mermaidStat?.svgs });
+      html = mdToHtml(pub, { publicized: true, math: true, measureMath: await createOutputMeasure(pub), footnotes: true, headingNumbers: exportHeadingNumbers(), srcMap: images.map, mermaidSvgs: mermaidStat?.svgs });
     } finally { mermaidStat?.svgs?.clear(); }
     return { ok: true, pub, pubText, html, mathCss, title: mdTitle(pub), images: images.summary };
   }
@@ -3644,6 +3648,8 @@ export function installExtras(deps) {
       + `<span class="mp-num" data-pn="${it.id}" style="margin-left:8px;color:var(--mp-muted);font:12px var(--mp-font-mono)">${it.fmt(pv[it.id])}</span>`
       + `</td></tr>`).join('')}`
       + `<tr><td style="white-space:nowrap" title="右下角可直接输入缩放百分比，回车生效">底部状态栏</td><td><label style="cursor:pointer"><input type="checkbox" id="mp-pref-statusbar"${pv.statusbar ? ' checked' : ''} style="accent-color:var(--mp-primary)"> 显示</label></td></tr>`
+      + `<tr><td style="white-space:nowrap">长公式</td><td><label style="cursor:pointer"><input type="checkbox" id="mp-pref-fit-math"${pv.fitMath ? ' checked' : ''} style="accent-color:var(--mp-primary)"> 始终缩放至完整显示</label>`
+      + `<div style="font-size:12px;color:var(--mp-muted)">关闭时可点省略号临时查看全式。打印、导出 PDF 和 HTML 时始终完整显示。</div></td></tr>`
       + `</table>`;
     const generalSec = `<table>`
       + `<tr><td style="white-space:nowrap" title="上次的文件若已被移走，则自动往后找最近一个仍在的">启动</td><td>`
@@ -3797,6 +3803,10 @@ export function installExtras(deps) {
     d.querySelectorAll('[data-font-preset]').forEach(el => { el.onchange = () => { if(el.value === '__custom') d.querySelector('#mp-font-'+el.dataset.fontPreset).focus(); else void setFontPreference({[el.dataset.fontPreset]:el.value}); }; });
     d.querySelector('#mp-font-reset').onclick = () => { void setFontPreference(Object.fromEntries(FONT_ROLES.map(r => [r.id,'']))); };
     refreshAppearanceControls();
+    if (typeof window.mpUpdateSettings === 'function') {
+      const table = d.querySelector('#mp-autosave').closest('table');
+      panelLifecycles.get(d).cleanup.add(window.mpUpdateSettings(table.insertRow()));
+    }
     {
       const hp = window.mpHost, enabled = d.querySelector('#mp-autosave'), seconds = d.querySelector('#mp-autosave-seconds');
       let current = { enabled: false, seconds: 30 }, busy = false;
@@ -3833,6 +3843,8 @@ export function installExtras(deps) {
       }
       const sbx = d.querySelector('#mp-pref-statusbar');
       if (sbx) sbx.checked = !!s.statusbar;
+      const fitMath = d.querySelector('#mp-pref-fit-math');
+      if (fitMath) fitMath.checked = !!s.fitMath;
       const avoidance = d.querySelector('#mp-pref-float-avoidance');
       if (avoidance) avoidance.checked = s.floatAvoidance !== 0;
     };
@@ -3853,6 +3865,8 @@ export function installExtras(deps) {
     });
     const sb = d.querySelector('#mp-pref-statusbar');
     if (sb) sb.onchange = () => prefWrite('statusbar', sb.checked ? 1 : 0);
+    const fitMath = d.querySelector('#mp-pref-fit-math');
+    if (fitMath) fitMath.onchange = () => prefWrite('fitMath', fitMath.checked ? 1 : 0);
     const avoidance = d.querySelector('#mp-pref-float-avoidance');
     if (avoidance) avoidance.onchange = () => prefWrite('floatAvoidance', avoidance.checked ? 1 : 0);
     d.querySelectorAll('input[name="mp-outline-mode"]').forEach((el) => {
@@ -3911,7 +3925,7 @@ export function installExtras(deps) {
     if (rst) rst.onclick = () => {
       try { localStorage.removeItem('mp-surfaces'); } catch { }
       // 版式四项一并回默认（否则"恢复默认"只恢复一半，用户会以为没生效）
-      try { for (const k of ['pageWidth', 'zoom', 'island', 'statusbar', 'floatAvoidance']) localStorage.removeItem('mp-pref-' + k); } catch { }
+      try { for (const k of ['pageWidth', 'zoom', 'island', 'statusbar', 'floatAvoidance', 'fitMath']) localStorage.removeItem('mp-pref-' + k); } catch { }
       if (window.mpEngine && window.mpEngine.applyPrefs) window.mpEngine.applyPrefs();
       applySurfaces(); settingsDialog(d.dataset.section);
     };

@@ -1,3 +1,13 @@
+# MarkPilot 3.8.13 · MarkPilot for DSH 2.2.3
+
+放大页面时，长公式会按可用宽度等比缩放。超长公式保留易读字号，鼠标悬停时才显示滚动条。用 Shift + 滚轮横向浏览，或点边缘的省略号看全式，点击正文即可回到原来的位置。
+
+在「编辑器设置 → 页面 → 长公式」勾选「始终缩放至完整显示」，就能随时看到整条公式。打印、导出 PDF 和 HTML 时始终显示完整公式。
+
+Windows 安装版和便携版启动时自动检查并下载更新，可立即重启升级，也可等退出后自动安装。在「编辑器设置 → 常规与保存 → 软件更新」切换为手动后，点「检查更新」只查询版本，点「更新」即可由程序完成升级。
+
+[下载 Windows 桌面版](https://github.com/ltmroberthk915/markpilot/releases/tag/v3.8.13) · [下载 DSH 插件](https://github.com/ltmroberthk915/markpilot/releases/tag/dsh-markdown-editor-typora-v2.2.3)
+
 # MarkPilot for DSH 2.2.1
 
 全屏写作时，文字和纸面一起切换。浅色书页保留暖白纸色，深色研报保留深底浅字。退出全屏后，如果文档与宿主明暗一致，编辑器自动恢复你选过的透明效果。

@@ -1,4 +1,5 @@
 import { diagramTheme, renderDiagram } from './mermaid-render.js';
+import { createBlockMathFit } from './block-math-fit.js';
 import { mountDiagramViewer } from './mermaid-viewer.js';
 import { mountCellOverlay, ownsCellOverlay, readCellOverlayPlacement, applyCellOverlayPlacement } from "./cell-overlay-host.js";
 import { createAsyncMarkdown } from './async-markdown.js';
@@ -941,14 +942,19 @@ class MathPreview extends WidgetType {
     // 【选区态·2026-10-07】公式落在选区里但**光标不在其中**时保持渲染，只加选中底色
     // （原生 ::selection 盖不到 widget 内部字形，必须自带类；色值走主题变量，不写死）。
     if (this.selected) span.className += " mp-math-selected";
-    if (this.region) {
-      const region = inputView.state.field(regionIndexField).byId.get(this.region.id);
-      if (region) { span.dataset.mpRegion = region.id; bindContainer(span, region.context, this.display); }
-    }
-    const lease = this.region ? rendererLifecycle.mount(inputView,this.region,span) : null;
+    // Cached widgets can be reused after undo with a new region revision.
+    const region = this.region && inputView.state.field(regionIndexField).byId.get(this.region.id);
+    if (region) { span.dataset.mpRegion = region.id; bindContainer(span, region.context, this.display); }
+    const lease = region ? rendererLifecycle.mount(inputView,region,span) : null;
     renderMathDOM(span, this.tex, this.display);
     if (!this.display && !this.live) rememberInlineMathMetrics(inputView, this.region, span);
-    if (this.display) rememberBlockHeight(this.tex, span, this.live,this.region,lease);
+    if (this.display) {
+      const remember = () => rememberBlockHeight(this.tex, span, this.live, region, lease);
+      if (!this.live && lease) {
+        blockMathFit ??= createBlockMathFit(floatScrollbarHit, mpZoomOf, !!mpPref('fitMath'));
+        if (!blockMathFit.mount(span, inputView, lease, remember)) remember();
+      } else remember();
+    }
     return span;
   }
   // CM6 契约：estimatedHeight 是数值，-1＝无估计（基类哨兵）；绝不下发 undefined
@@ -1024,6 +1030,7 @@ class InlineMathSpace extends WidgetType {
  *  性能：只有窗口 resize 才重算版心（rAF 合并）；打字路径上一个字节都没加。 */
 const MP_PREFS = [
   { id: "pageWidth", def: 74, min: 40, max: 100 },   // 版心：占窗口宽的百分比（默认贴合 Typora 观感）
+  { id: "fitMath", def: 0, min: 0, max: 1 },
   { id: "zoom", def: 100, min: 50, max: 300 },       // 内容缩放（%）
   { id: "island", def: 100, min: 80, max: 140 },     // 工具岛尺寸（%），与缩放互不影响
   { id: "statusbar", def: 1, min: 0, max: 1 },       // 底部状态栏开关
@@ -1059,6 +1066,7 @@ function mpPrefNotify(ids) {
   for (const fn of [...mpPrefSubs]) { try { fn(snap, ids); } catch (err) { console.error("[mp] prefs 订阅者异常：", err); } }
 }
 window.mpPrefs = { get: mpPrefsAll, set: mpSetPref, subscribe: mpPrefSubscribe, notify: mpPrefNotify };
+let blockMathFit = null;
 let mpPageRaf = 0;
 let mpAppliedPageWidthPct = null;
 let mpMeasuredPageWidth = null;
@@ -1084,7 +1092,7 @@ function applyEnginePrefs(changedPref) {
   root.style.setProperty("--mp-zoom", (p.zoom / 100).toFixed(4));
   root.dataset.mpStatusbar = p.statusbar ? "1" : "0";
   if (zoomWrap) zoomWrap.style.setProperty("--mp-zoom", (p.zoom / 100).toFixed(4));
-  if (!toolbarOnly) { schedulePageWidth(); scheduleTableWidthRefresh(); }
+  if (!toolbarOnly) { schedulePageWidth(); scheduleTableWidthRefresh(); blockMathFit?.update(!!p.fitMath); }
   applyFloatPreference();
 }
 function schedulePageWidth() {
@@ -8127,8 +8135,8 @@ window.addEventListener('storage', event => {
  * 与既有 mpPrefNotify(['pageWidth']) 广播；绝不回写 storage（远端事件不会
  * 触发 mpSetPref，本地回写会造成环）；不动 float 监听器与其它任何键。 */
 window.addEventListener('storage', event => {
-  if (event.key === 'mp-pref-pageWidth' || event.key === null) {
-    applyEnginePrefs(); mpPrefNotify(['pageWidth']);
+  if (event.key === 'mp-pref-pageWidth' || event.key === 'mp-pref-fitMath' || event.key === null) {
+    applyEnginePrefs(); mpPrefNotify(event.key ? [event.key.slice(8)] : ['pageWidth', 'fitMath']);
   }
 });
 function registerFloat(v, box, lease, widget) {
@@ -9630,6 +9638,32 @@ ${editorKaiRuleCss()}
 }
 .mp-cm6-math-block { display: block; background: transparent; margin: 0; padding: 0.15em 0; border-radius: 0; }
 .mp-cm6-math-block .katex-display { margin: 0; }
+.mp-math-fit {
+  display:block; position:relative; min-width:0;
+  --dot-size:calc(3px / var(--mp-zoom, 1));
+}
+.mp-math-scroll {
+  display:block; position:relative; overflow:auto hidden; overscroll-behavior-x:contain;
+  scrollbar-width:thin; scrollbar-color:transparent transparent;
+}
+.mp-math-scroll > .katex-display { width:max-content; margin:0 auto; }
+.mp-math-fit:not(.is-wide) .katex:has(> .katex-html > .katex-tag),
+.mp-math-fit:not(.is-wide) .katex-html:has(> .katex-tag) { position:static; }
+.mp-math-fit:is(:hover,:focus-within,:active) .mp-math-scroll { scrollbar-color:var(--mp-muted) transparent; }
+.mp-math-fit.is-wide { padding-bottom:calc(6 * var(--dot-size)); }
+.mp-math-more {
+  position:absolute; bottom:0; width:calc(10 * var(--dot-size)); height:calc(6 * var(--dot-size));
+  border:none; padding:0; background:transparent; color:var(--mp-muted); cursor:pointer;
+  border-radius:calc(2 * var(--dot-size)); user-select:none;
+}
+.mp-math-more.is-left { left:0; }
+.mp-math-more.is-right { right:0; }
+.mp-math-more::before {
+  content:""; display:block; margin:auto; border-radius:50%; background:currentColor;
+  width:var(--dot-size); height:var(--dot-size);
+  box-shadow:calc(-2 * var(--dot-size)) 0 currentColor,calc(2 * var(--dot-size)) 0 currentColor;
+}
+.mp-math-more:is(:hover,:focus-visible) { color:var(--mp-primary); background:color-mix(in srgb,currentColor 10%,transparent); }
 /* 块公式**源码展开**期间：与渲染态同轴居中（防"居中→左"横跳；纯视觉行类，不进高度图） */
 .cm-line.mp-math-src { text-align: center; }
 .mp-cm6-math-live { display: block; border: 1px dashed var(--mp-border); background: var(--mp-codeBg); margin: 0; padding: 0.4em 1em; }
@@ -12370,6 +12404,7 @@ function boot(content) {
   // 从视图在 open() 时用**自己的最小 state**现场创建）——故这里不需要 Compartment，扩展数组结构零改动；
   // 引擎侧唯一的钩子就是上面 updateListener 里的那一行 mirror(u.state)。
   window.mpSplit = installSplit({ EditorView, EditorState, getView: () => view,
+    mathControlHit: event => blockMathFit?.controlHit(event),
     imagePayloads: () => embeddedImages(view.state, regionIndexField),
     selectSource: pos => commands.run(() => {
       pos = safeImagePayloadPosition(embeddedImages(view.state, regionIndexField), pos);

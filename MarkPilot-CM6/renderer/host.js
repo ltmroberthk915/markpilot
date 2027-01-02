@@ -1274,3 +1274,73 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'hidden') return;
   flushReadingPosition('visibility-hidden');
 });
+
+window.mpUpdateSettings = row => {
+  const api = window.mpHost;
+  const label = row.insertCell(), controls = row.insertCell();
+  label.style.whiteSpace = 'nowrap';
+  label.innerHTML = '<label for="mp-update-mode">软件更新</label>';
+  controls.innerHTML = '<select id="mp-update-mode" disabled><option value="auto">自动</option><option value="manual">手动</option></select>' +
+    '<button type="button" id="mp-update-check" style="margin-left:12px" disabled>检查更新</button>' +
+    '<div style="margin-top:6px;font-size:12px;color:var(--mp-muted)" id="mp-update-hint"></div>' +
+    '<div role="status" style="margin-top:4px;font-size:12px"></div>';
+  const mode = controls.querySelector('select'), check = controls.querySelector('button');
+  for (const control of [mode, check]) {
+    Object.assign(control.style, {
+      font: 'inherit', color: 'var(--mp-fg)', background: 'var(--mp-bg)',
+      border: '1px solid var(--mp-border)', borderRadius: '6px', padding: '4px 10px', cursor: 'pointer'
+    });
+  }
+  check.style.color = 'var(--mp-primary)';
+  const hint = controls.querySelector('#mp-update-hint'), message = controls.querySelector('[role=status]');
+  let last, saving = false;
+  function display(status) {
+    last = status;
+    const { automatic, phase, version, percent, scheduled } = status;
+    mode.value = automatic ? 'auto' : 'manual';
+    mode.disabled = saving;
+    hint.textContent = automatic ? '启动时在后台检查并下载。关闭所有窗口后，自动覆盖安装。' :
+      '点击「检查更新」查看新版。选择更新后，程序会自动下载并安装。';
+    const busy = phase === 'checking' || phase === 'downloading';
+    check.disabled = saving || busy;
+    check.style.opacity = check.disabled ? '0.7' : '1';
+    check.style.cursor = check.disabled ? 'default' : 'pointer';
+    check.textContent = phase === 'ready' ? (scheduled ? '重启并更新' : '更新') :
+      phase === 'available' ? '更新' : busy ? (phase === 'checking' ? '检查中…' : '下载中…') : '检查更新';
+    const details = {
+      checking: '正在检查更新…', current: '已是最新版本', available: '发现新版本 ' + version,
+      external: '发现新版本 ' + version + ' · 请在正式发行版中更新',
+      downloading: '正在下载 ' + version + ' · ' + percent + '%',
+      ready: version + (scheduled ? ' 将在正常退出后安装' : ' 已下载并通过校验'),
+      failed: '更新未完成，请检查网络和磁盘空间后重试', invalid: '更新包校验失败，已停止安装'
+    };
+    message.textContent = '当前版本 ' + status.current + (details[phase] ? ' · ' + details[phase] : '');
+  }
+  const unsubscribe = api.onUpdate(display);
+  const failed = () => { message.textContent = '无法获取更新状态，请稍后重试'; };
+  api.updateStatus().then(s => { if (!last) display(s); }, failed);
+  mode.onchange = async () => {
+    const value = mode.value === 'auto';
+    saving = mode.disabled = check.disabled = true;
+    try {
+      const saved = await api.settingSet('autoUpdate', value);
+      if (!saved.ok) throw new Error();
+      last = await api.updateStatus();
+      saving = false;
+      display(last);
+    } catch {
+      saving = false;
+      display(last);
+      message.textContent = '更新设置未保存，请检查设置文件的写入权限';
+    }
+  };
+  check.onclick = async () => {
+    try {
+      if (last.scheduled) {
+        if (!await api.updateRestart()) message.textContent = '请先保存所有窗口的修改，再重启更新。';
+      } else if (last.phase === 'ready' || last.phase === 'available') await api.updateInstall();
+      else await api.updateCheck();
+    } catch { failed(); }
+  };
+  return unsubscribe;
+};

@@ -204,6 +204,7 @@ export function measureInPlace(node) {
     + 'font-family:' + (style.fontFamily || 'system-ui, sans-serif') + ';'
     + 'font-size:' + (style.fontSize || '16px') + ';'
     + 'line-height:' + (style.lineHeight || '1.5');
+  if (node.classList.contains('mp-math-block')) wrap.style.width = 'max-content';
   const clone = node.cloneNode(true);
   for (const el of [clone, ...clone.querySelectorAll('*')]) {
     if (!el.attributes) continue;
